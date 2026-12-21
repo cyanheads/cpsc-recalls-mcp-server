@@ -1,6 +1,6 @@
 # cpsc-recalls-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 17:50:27
+Generated on: 2026-12-21 15:14:14
 
 ```text
 cpsc-recalls-mcp-server/
@@ -153,7 +153,10 @@ cpsc-recalls-mcp-server/
 │   │       │   ├── cpsc-get-recent.tool.ts
 │   │       │   └── cpsc-search-recalls.tool.ts
 │   │       ├── count-paging.ts
-│   │       └── markdown-escape.ts
+│   │       ├── markdown-escape.ts
+│   │       ├── matches-upc.ts
+│   │       ├── recall-notice.ts
+│   │       └── recall-product.ts
 │   ├── services/
 │   │   └── cpsc-recall/
 │   │       ├── cpsc-recall-service.ts
@@ -203,6 +206,7 @@ cpsc-recalls-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
