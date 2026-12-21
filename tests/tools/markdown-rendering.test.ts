@@ -224,6 +224,18 @@ describe.each([
     expect(hrefs(html)).toEqual(autolinks ? ['http://www.example.com/model'] : []);
   });
 
+  it.each([
+    'https://cpsc.gov.example.org/a` [go](https://example.org)',
+    'https://cpsc.gov/a\n\n[go](https://example.org)',
+  ])('keeps malformed source %j literal even with Markdown or autolinks', (cpsc_url) => {
+    const blocks = cpscGetRecall.format!(
+      cpscGetRecall.output.parse({ ...record, cpsc_url, coordinated_recalls: [], description: '' }),
+    );
+    const html = render(blocks.map((b) => (b.type === 'text' ? b.text : '')).join(''));
+    expect(visible(html)).toContain(cpsc_url.replaceAll('\n\n', ' '));
+    expect(hrefs(html)).toEqual([]);
+  });
+
   it('shows an address GFM does not autolink as escaped text', () => {
     const text = 'a "www.x.com/a*b*" b https://my_site.com/a*b* c https://_x_ d';
     const html = render(escapeMarkdown(text));

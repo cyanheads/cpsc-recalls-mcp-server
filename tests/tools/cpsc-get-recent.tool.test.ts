@@ -65,7 +65,7 @@ const makeFormatResult = (
       ...recallOverrides,
     },
   ],
-  period: { start: '2025-03-01', end: '2025-03-31', days: 30 },
+  period: { start: '2025-03-02', end: '2025-03-31', days: 30 },
   total_found: 1,
   truncated: false,
   offset: 0,
@@ -106,6 +106,50 @@ describe('cpsc_get_recent', () => {
     ctx = createMockContext({ errors: cpscGetRecent.errors });
     vi.mocked(getCpscRecallService).mockReturnValue({ getRecent: mockGetRecent } as never);
     mockGetRecent.mockReset();
+  });
+
+  describe('UTC calendar window', () => {
+    it('exercises both Pacific time offsets across the November clock change', () => {
+      expect(new Date('2026-10-28T00:15:00Z').getTimezoneOffset()).toBe(420);
+      expect(new Date('2026-11-03T00:15:00Z').getTimezoneOffset()).toBe(480);
+    });
+
+    it.each([
+      { input: {}, days: 30, now: '2026-11-28T00:15:00Z', start: '2026-10-30' },
+      { input: { days: 1 }, days: 1, now: '2026-01-01T00:01:00Z', start: '2026-01-01' },
+      { input: { days: 7 }, days: 7, now: '2026-03-10T23:45:00Z', start: '2026-03-04' },
+      { input: { days: 7 }, days: 7, now: '2026-11-03T00:15:00Z', start: '2026-10-28' },
+      { input: { days: 365 }, days: 365, now: '2025-01-01T00:15:00Z', start: '2024-01-03' },
+    ])('uses a $days-day inclusive window at $now', async ({ input, days, now, start }) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date(now));
+        const end = now.slice(0, 10);
+        mockGetRecent.mockResolvedValueOnce([]);
+        const result = await runToolContract(cpscGetRecent, input);
+        const notice = `No CPSC recalls were issued between ${start} and ${end}.`;
+        expect(mockGetRecent).toHaveBeenCalledWith(start, end, expect.anything());
+        expect(result.structuredContent).toMatchObject({
+          period: { start, end, days },
+          notice: expect.stringContaining(notice),
+        });
+        expect(wireText(result)).toContain(
+          `${start} to ${end} (${days} ${days === 1 ? 'day' : 'days'})`,
+        );
+        expect(wireText(result)).toContain(notice);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([0, -1, 1.5, 366])('rejects %s days before fetching', async (days) => {
+      const result = await runToolContract(cpscGetRecent, { days });
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+      expect(wireText(result)).toContain('invalid_arguments');
+      expect(mockGetRecent).not.toHaveBeenCalled();
+    });
   });
 
   it('returns recent recalls with period metadata', async () => {
@@ -162,7 +206,7 @@ describe('cpsc_get_recent', () => {
 
   it('format renders period header and recall rows', () => {
     const text = formatText(makeFormatResult());
-    expect(text).toContain('2025-03-01');
+    expect(text).toContain('2025-03-02');
     expect(text).toContain('2025-03-31');
     expect(text).toContain('25043');
     expect(text).toContain('Fire hazard');
@@ -175,7 +219,7 @@ describe('cpsc_get_recent', () => {
     const result = makeFormatResult();
     expect(formatText(result)).toBe(
       [
-        '# Recent CPSC Recalls — 2025-03-01 to 2025-03-31 (30 days)',
+        '# Recent CPSC Recalls — 2025-03-02 to 2025-03-31 (30 days)',
         '',
         'Found 1 recall.',
         '',
@@ -407,10 +451,10 @@ describe('cpsc_get_recent', () => {
     it('format names a one-day window in the singular', () => {
       const oneDay = formatText(
         makeFormatResult(undefined, {
-          period: { start: '2026-09-23', end: '2026-09-24', days: 1 },
+          period: { start: '2026-09-24', end: '2026-09-24', days: 1 },
         }),
       );
-      expect(oneDay).toContain('# Recent CPSC Recalls — 2026-09-23 to 2026-09-24 (1 day)');
+      expect(oneDay).toContain('# Recent CPSC Recalls — 2026-09-24 to 2026-09-24 (1 day)');
 
       expect(formatText(makeFormatResult())).toContain('(30 days)');
     });
@@ -568,6 +612,52 @@ describe('cpsc_get_recent', () => {
    * reason plus recovery hint on failure.
    */
   describe('wire contract', () => {
+    it('keeps a non-CPSC source visible without a verification link', async () => {
+      const URL = 'https://www.cpsc.gov.example.org/a';
+      mockGetRecent.mockResolvedValueOnce([makeRaw({ URL })]);
+      const result = await runToolContract(cpscGetRecent, {});
+      expect(result.structuredContent).toMatchObject({
+        recalls: [
+          { cpsc_url: URL, data_quality_notes: [expect.stringContaining('Invalid cpsc_url')] },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('recalls.0.cpsc_url_corrected');
+      const text = wireText(result);
+      expect(text).toContain(URL);
+      expect(text).toContain('Invalid cpsc_url');
+      expect(text).not.toContain('[CPSC page]');
+    });
+
+    it('distinguishes unnamed products from missing entries while flagging a malformed URL', async () => {
+      mockGetRecent.mockResolvedValueOnce([
+        makeRaw({
+          Products: [{ Name: '', Type: 'Toy Figures', CategoryID: '2192' }],
+          URL: 'https:/www.cpsc.gov/a',
+        }),
+      ]);
+      const result = await runToolContract(cpscGetRecent, {});
+      expect(result.structuredContent).toMatchObject({
+        recalls: [
+          {
+            products: [],
+            cpsc_url: 'https:/www.cpsc.gov/a',
+            cpsc_url_corrected: 'https://www.cpsc.gov/a',
+            data_quality_notes: [
+              expect.stringContaining('product names'),
+              expect.stringContaining('cpsc_url'),
+            ],
+          },
+        ],
+      });
+      const text = wireText(result);
+      expect(text).toContain('product names');
+      expect(text).not.toContain('no product entries');
+      expect(text).not.toContain('Toy Figures');
+      expect(text).toContain('https:/www.cpsc.gov/a');
+      expect(text).toContain('[CPSC page](<https://www.cpsc.gov/a>)');
+      expect(text).toContain('server-derived');
+    });
+
     /** Search rows gained last_updated and distributors; the recent feed's rows did not. */
     it('keeps the recent row fields unchanged', async () => {
       mockGetRecent.mockResolvedValueOnce([

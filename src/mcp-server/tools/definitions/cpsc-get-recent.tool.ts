@@ -6,9 +6,14 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { createCountPaging } from '@/mcp-server/tools/count-paging.js';
 import { escapeMarkdown as md } from '@/mcp-server/tools/markdown-escape.js';
+import {
+  noticeSchema,
+  recallNotice,
+  renderNotice,
+  SOURCE_NOTE,
+} from '@/mcp-server/tools/recall-notice.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
 import { REMEDY_OPTIONS_DESCRIPTION } from '@/services/cpsc-recall/remedy-options.js';
 import type { RawRecall } from '@/services/cpsc-recall/types.js';
@@ -16,10 +21,6 @@ import type { RawRecall } from '@/services/cpsc-recall/types.js';
 /** Static jurisdiction note included in every response. */
 const JURISDICTION =
   'CPSC covers consumer products — toys, electronics, furniture, appliances, tools, clothing — including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks. Food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.';
-
-/** Static provenance caveat included in every response. */
-const SOURCE_NOTE =
-  'Recall fields are CPSC record text, with HTML markup and character codes converted to plain text; this server does not otherwise edit or verify them. CPSC records occasionally carry missing or inconsistent text. Check cpsc_url before acting on a recall for a consumer-facing decision.';
 
 /** The longest window `days` accepts. */
 const MAX_DAYS = 365;
@@ -46,11 +47,11 @@ const recentRecallSchema = z
         `${REMEDY_OPTIONS_DESCRIPTION} Open cpsc_get_recall for remedy instructions when the list is empty.`,
       ),
     products: z.array(z.string().describe('Product name.')).describe('Product names recalled.'),
-    cpsc_url: z.string().describe('Official CPSC recall page URL.'),
+    ...noticeSchema.shape,
     data_quality_notes: z
-      .array(z.string().describe('One gap found in the CPSC record.'))
+      .array(z.string().describe('One issue observed in the CPSC record.'))
       .describe(
-        'Gaps this server observed in the CPSC record — absent hazard text, absent product entries. Derived from which fields CPSC left empty, not from any judgement about the recall itself. Empty when nothing is missing.',
+        'The server flags absent hazard text, missing product entries, entries with no names at all, or a malformed cpsc_url. These checks do not assess the recall itself. Empty when no issues were detected.',
       ),
   })
   .describe('A recent CPSC recall.');
@@ -66,8 +67,12 @@ function toRecentRecall(r: RawRecall): RecentRecall {
   if (hazards.length === 0) {
     data_quality_notes.push('CPSC listed no hazard description for this recall.');
   }
-  if (products.length === 0) {
+  if (r.Products.length === 0) {
     data_quality_notes.push('CPSC listed no product entries for this recall.');
+  } else if (products.length === 0) {
+    data_quality_notes.push(
+      'CPSC listed no product names for this recall. Check cpsc_get_recall for product categories.',
+    );
   }
 
   return {
@@ -77,7 +82,7 @@ function toRecentRecall(r: RawRecall): RecentRecall {
     hazards,
     remedy_options: r.RemedyOptions.map((o) => o.Option).filter(Boolean),
     products,
-    cpsc_url: r.URL,
+    ...recallNotice(r.URL, data_quality_notes),
     data_quality_notes,
   };
 }
@@ -94,7 +99,7 @@ function renderRecallBlock(r: RecentRecall): string {
     'CPSC source fields:',
     `Hazard: ${hazardText}  |  Remedy: ${remedyText}`,
     `Products: ${productText}`,
-    markdownLink('CPSC page', r.cpsc_url),
+    renderNotice('CPSC page', r),
   ];
   if (r.data_quality_notes.length > 0) {
     lines.push(`**Data quality (server-assessed):** ${r.data_quality_notes.join(' ')}`);
@@ -141,7 +146,7 @@ export function createCpscGetRecent(clampLimits: boolean) {
   const paging = createCountPaging('cpsc_get_recent', PAGE_CEILING, clampLimits);
   return tool('cpsc_get_recent', {
     title: 'Get Recent CPSC Recalls',
-    description: `Fetch the most recent CPSC consumer product recalls, newest-first, from a window of the last N days (default 30, up to 365). Use for "what's been recalled lately?" or a product safety feed; to find recalls by product, brand, hazard, or an older date range, use cpsc_search_recalls. A page holds up to ${PAGE_CEILING.toLocaleString('en-US')} recalls. Continue by adding the number returned to offset. Narrowing days drops the oldest recalls because the window is anchored to today. Pass a recall_number to cpsc_get_recall for the full record. CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.`,
+    description: `Fetch the most recent CPSC consumer product recalls, newest-first, for the last N UTC calendar days including today (default 30, up to 365). Use for "what's been recalled lately?" or a product safety feed; to find recalls by product, brand, hazard, or an older date range, use cpsc_search_recalls. A page holds up to ${PAGE_CEILING.toLocaleString('en-US')} recalls. Continue by adding the number returned to offset. Narrowing days drops the oldest recalls because the window is anchored to today. Pass a recall_number to cpsc_get_recall for the full record. CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.`,
     annotations: { readOnlyHint: true },
 
     input: z.object({
@@ -152,7 +157,7 @@ export function createCpscGetRecent(clampLimits: boolean) {
         .max(MAX_DAYS)
         .default(30)
         .describe(
-          'Look back this many days from today. Defaults to 30. Use 7 for a weekly digest, 90 for a quarterly review.',
+          'Count this many UTC calendar days including today. Use 1 for today alone. Defaults to 30. Use 7 for a weekly digest, 90 for a quarterly review.',
         ),
       limit: paging.limit,
       offset: z
@@ -173,7 +178,7 @@ export function createCpscGetRecent(clampLimits: boolean) {
           end: z.string().describe('End date (today), ISO 8601.'),
           days: z.number().describe('Window length in days.'),
         })
-        .describe('Date range queried.'),
+        .describe('Inclusive UTC date range queried.'),
       total_found: z
         .number()
         .describe('Total recalls in this period, counted before offset and limit are applied.'),
@@ -193,11 +198,7 @@ export function createCpscGetRecent(clampLimits: boolean) {
         .describe(
           'Which products CPSC covers, including those near the lines of other agencies, and which agencies own food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF).',
         ),
-      source_note: z
-        .string()
-        .describe(
-          'Provenance caveat: recall fields are CPSC record text with HTML markup and character codes converted to plain text, not otherwise edited or verified; check cpsc_url before a consumer-facing decision.',
-        ),
+      source_note: z.string().describe(SOURCE_NOTE),
     }),
 
     enrichment: {
@@ -230,7 +231,7 @@ export function createCpscGetRecent(clampLimits: boolean) {
     async handler(input, ctx) {
       const endDate = new Date();
       const startDate = new Date(endDate);
-      startDate.setDate(endDate.getDate() - input.days);
+      startDate.setUTCDate(endDate.getUTCDate() - (input.days - 1));
 
       const dateStart = toIsoDate(startDate);
       const dateEnd = toIsoDate(endDate);

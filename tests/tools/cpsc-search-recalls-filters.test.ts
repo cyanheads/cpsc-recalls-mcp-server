@@ -195,6 +195,132 @@ describe('classified remedy, barcode, and incident searches', () => {
     expect(result.html).toContain('confirm');
   });
 
+  it.each([
+    ['0 82294 31975 4', '082294319754'],
+    ['0 82294-31975 4', '082294319754'],
+    ['0-82294 31975-4', '082294319754'],
+    ['UPC: 035011 937052', '035011937052'],
+    ['UPC #035011 937052', '035011937052'],
+    ['0 82294 31975 4', '319754'],
+    ['0 82294 319754', '082294319754'],
+    ['UPC #0 4038801113 7', '040388011137'],
+    ['072000 72970 0', '072000729700'],
+    ['UPC 61526 09253', '6152609253'],
+    ['UPC number 3 086120 600020', '3086120600020'],
+    ['UPC code number "084036 102204"', '084036102204'],
+    ['84931848528', '084931848528'],
+    ['1524100121266045', '266045'],
+  ])('keeps formatted or padded %j searchable by %s', async (Description, upc) => {
+    const result = await search({ upc }, recall('12345', { Description }));
+    expect(result.structuredContent).toMatchObject({ total_found: 1 });
+    expect(result.html).toContain('[12345]');
+  });
+
+  it.each([
+    ['24002', '8683363414008'],
+    ['24002', '8683363414367'],
+    ['24002', '8683363414176'],
+    ['24002', '414008'],
+    ['24002', '08683363414008'],
+    ['20110', '084931848528'],
+    ['20110', '084931845725'],
+    ['26227', '850022858529'],
+    ['25170', '849398065655'],
+    ['01111', '074590875416'],
+    ['02550', '011501'],
+    ['02097', '81010001'],
+    ['01199', '731015044719'],
+    ['16163', '9420015754155'],
+    ['14198', '942001574004'],
+    ['13157', '035011937052'],
+    ['10343', '076501222733'],
+    ['12125', '733132417926'],
+    ['12125', '32445066'],
+    ['07239', '698567910681'],
+    ['07239', '698567910742'],
+    ['08097', '769662308021'],
+    ['13259', '24245159'],
+    ['11302', '046677137076'],
+    ['07231', '77704403301'],
+  ])('finds %s by %s from description alone', async (number, upc) => {
+    const result = await search(
+      { upc },
+      recall('24002', { Description: '8683363414008 8683363414367 8683363414176' }),
+      recall('20110', { Description: '084931848528 084931845725', ProductUPCs: [] }),
+      recall('26227', { Description: '850022858529 70024' }),
+      recall('25170', { Description: '115 8-49398-06565-5 4' }),
+      recall('01111', { Description: '0-74590- 87541-6' }),
+      recall('02550', { Description: '011501- 092101' }),
+      recall('02097', { Description: '81010001- 81119999' }),
+      recall('01199', { Description: '7-31015-04471- 9' }),
+      recall('16163', { Description: 'Black 9 420015754 155 DASH_V5_5' }),
+      recall('14198', { Description: 'UPC "9 420015 7 4004"' }),
+      recall('13157', { Description: 'UPC code 035011 937052' }),
+      recall('10343', { Description: '(orange) UPC 076501 222733,' }),
+      recall('12125', { Description: '7331324 17926 7331324 45066 7331324 45202' }),
+      recall('07239', { Description: '91068 91074 6 98567 91068 1 6 98567 91074 2' }),
+      recall('08097', { Description: '769662 30802 1 05/2006' }),
+      recall('13259', { Description: 'UPC number 2424 5159.' }),
+      recall('11302', { Description: '46677 13 7076 and 46677 15 0419' }),
+      recall('07231', { Description: 'UPC number 7 7704 40330 1' }),
+    );
+    expect(result.structuredContent).toMatchObject({
+      total_found: 1,
+      recalls: [{ recall_number: number, upcs: [] }],
+      notice: expect.stringContaining('confirm'),
+    });
+    expect(result.html).toContain(`[${number}]`);
+    expect(result.html).toContain('confirm');
+  });
+
+  it.each([
+    ['8683363414008 8683363414367 8683363414176', '78683363414176'],
+    ['8683363414008 8683363414367', '0414008'],
+    ['123456 789012', '123456789012'],
+    ['011501- 092101', '011501092101'],
+    ['81010001- 81119999', '181119999'],
+    ['1234567 8901234', '12345678901234'],
+    ['0 82294 31975 4', '8229431975'],
+    ['0 82294-31975 4', '8229431975'],
+    ['UPC: 035011 937052', '035011'],
+    ['UPCs: 035011 937052', '035011937052'],
+    ['0-82294-319754', '8229431975'],
+    ['0 4038801113 7', '4038801113'],
+    ['UPC number 3 086120 600020', '3086120'],
+    ['12345 54321 123456', '54321123456'],
+    ['12345, 54321', '1234554321'],
+    ['12345  54321', '1234554321'],
+    ['7331324 17926 7331324 45066', '179267331324'],
+    ['7331324 17926 7331324 45066', '7331324'],
+    ['UPC code 035011 937052', '035011'],
+    ['9 420015754 155', '420015754'],
+    ['9 420015 7 4004', '420015'],
+    ['850022858529 70024', '970024'],
+  ])('rejects joins and interior matches in %j for %s', async (Description, upc) => {
+    const result = await search({ upc }, recall('12345', { Description }));
+    expect(result.structuredContent).toMatchObject({ total_found: 0, recalls: [] });
+    expect(result.html).toContain('brand and product');
+  });
+
+  it('counts adjacent code matches before applying the page cap and offset', async () => {
+    const rows = Array.from({ length: 501 }, (_, i) =>
+      recall(String(10000 + i), { Description: '123456 789012' }),
+    );
+    const page = await search({ upc: '123456', limit: 501 }, ...rows);
+    expect(page.structuredContent).toMatchObject({
+      total_found: 501,
+      has_more: true,
+      notice: expect.stringContaining('offset 500'),
+    });
+    expect(page.html).toContain('[10499]');
+    expect(page.html).not.toContain('[10500]');
+    expect(page.html).toContain('confirm');
+    const past = await search({ upc: '123456', offset: 501 }, ...rows);
+    expect(past.structuredContent).toMatchObject({ total_found: 501, recalls: [] });
+    expect(past.html).toContain('Offset 501 is past');
+    expect(past.html).not.toContain('confirm the UPC');
+  });
+
   it.each(['12345', 'abc', '036\t227'])(
     'rejects malformed UPC %j with a usable shape',
     async (upc) => {

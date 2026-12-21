@@ -42,7 +42,7 @@ export interface RawRecall {
 }
 
 export interface RawProduct {
-  /** Always empty. */
+  /** CPSC category identifier. Can be blank even when Type is populated. */
   CategoryID: string;
   /** Always empty in full dataset. */
   Description: string;

@@ -1673,6 +1673,54 @@ describe('cpsc_search_recalls', () => {
    * reason plus recovery hint on failure.
    */
   describe('wire contract', () => {
+    it('keeps a non-CPSC source visible without a verification link', async () => {
+      const URL = 'https://www.cpsc.gov.example.org/a';
+      mockSearch.mockResolvedValueOnce([makeRaw({ URL })]);
+      const result = await runToolContract(cpscSearchRecalls, { title_search: 'ACME' });
+      expect(result.structuredContent).toMatchObject({
+        recalls: [
+          { cpsc_url: URL, data_quality_notes: [expect.stringContaining('Invalid cpsc_url')] },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('recalls.0.cpsc_url_corrected');
+      const text = wireText(result);
+      expect(text).toContain(URL);
+      expect(text).toContain('Invalid cpsc_url');
+      expect(text).not.toContain('[View recall]');
+    });
+
+    it('keeps category-only products and separates the source URL from a corrected link', async () => {
+      mockSearch.mockResolvedValueOnce([
+        makeRaw({
+          Products: [
+            { Name: '', NumberOfUnits: '', Type: 'Shoes, Sandals & Boots', CategoryID: '2122' },
+            { Name: 'A', NumberOfUnits: '12', Type: 'Toy Figures', CategoryID: '2192' },
+          ],
+          URL: 'hhttps://www.cpsc.gov/a',
+        }),
+      ]);
+      const result = await runToolContract(cpscSearchRecalls, { title_search: 'ACME' });
+      expect(result.structuredContent).toMatchObject({
+        recalls: [
+          {
+            products: [
+              { name: '', units_recalled: '', type: 'Shoes, Sandals & Boots', category_id: '2122' },
+              { name: 'A', units_recalled: '12', type: 'Toy Figures', category_id: '2192' },
+            ],
+            cpsc_url: 'hhttps://www.cpsc.gov/a',
+            cpsc_url_corrected: 'https://www.cpsc.gov/a',
+            data_quality_notes: [expect.stringContaining('cpsc_url')],
+          },
+        ],
+      });
+      const text = wireText(result);
+      expect(text).toContain('Type: Shoes, Sandals & Boots · Category ID: 2122');
+      expect(text).toContain('A (12) · Type: Toy Figures · Category ID: 2192');
+      expect(text).toContain('hhttps://www.cpsc.gov/a');
+      expect(text).toContain('[View recall](<https://www.cpsc.gov/a>)');
+      expect(text).toContain('server-derived');
+    });
+
     it('carries the window and its paging state on both surfaces', async () => {
       mockSearch.mockResolvedValueOnce(
         Array.from({ length: 5 }, (_, i) => makeRaw({ RecallNumber: `2504${i}` })),

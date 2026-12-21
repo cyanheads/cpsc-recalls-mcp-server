@@ -6,9 +6,17 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { markdownImage, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { markdownImage } from '@cyanheads/mcp-ts-core/utils';
 import { createCountPaging } from '@/mcp-server/tools/count-paging.js';
 import { escapeMarkdown as md } from '@/mcp-server/tools/markdown-escape.js';
+import { matchesUpc } from '@/mcp-server/tools/matches-upc.js';
+import {
+  noticeSchema,
+  recallNotice,
+  renderNotice,
+  SOURCE_NOTE,
+} from '@/mcp-server/tools/recall-notice.js';
+import { productSchema, recallProduct, renderCategory } from '@/mcp-server/tools/recall-product.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
 import {
   REMEDY_OPTIONS,
@@ -22,10 +30,6 @@ import type { CpscSearchParams, RawRecall } from '@/services/cpsc-recall/types.j
  */
 const JURISDICTION =
   'CPSC covers consumer products — toys, electronics, furniture, appliances, tools, clothing — including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks. Food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies. Search here before routing a product near one of those lines to another agency.';
-
-/** Static provenance caveat included in every response. */
-const SOURCE_NOTE =
-  'Recall fields are CPSC record text, with HTML markup and character codes converted to plain text; this server does not otherwise edit or verify them. CPSC records occasionally carry missing or inconsistent text. Check cpsc_url before acting on a recall for a consumer-facing decision.';
 
 /**
  * Sent as `RecallDateStart` when a search would otherwise send no upstream parameter.
@@ -132,27 +136,6 @@ function matchesEveryWord(recall: RawRecall, filter: AppliedFilter): boolean {
   return filter.words.every((word) => haystack.includes(word));
 }
 
-/**
- * Test complete digit runs, including formatted or unusually long codes.
- * Preserve the suffix width and disregard zero padding only for full-code equality.
- */
-function matchesUpc(recall: RawRecall, query: { digits: string; unpadded: string }): boolean {
-  const matches = (candidate: string) => {
-    const digits = candidate.replace(/[ -]/g, '');
-    return (
-      digits.length >= 6 &&
-      (digits.endsWith(query.digits) || digits.replace(/^0+/, '') === query.unpadded)
-    );
-  };
-
-  if (recall.ProductUPCs.some(({ UPC }) => matches(UPC))) return true;
-  if (recall.Description === null) return false;
-  for (const [candidate] of recall.Description.matchAll(/[0-9](?:[ -]?[0-9])*/g)) {
-    if (matches(candidate)) return true;
-  }
-  return false;
-}
-
 const recallSchema = z
   .object({
     recall_number: z
@@ -169,7 +152,7 @@ const recallSchema = z
     remedy_options: z
       .array(z.string().describe('Remedy type.'))
       .describe(
-        `${REMEDY_OPTIONS_DESCRIPTION} Multiple may apply. Read remedy_summary for instructions and cpsc_url when the instructions are missing.`,
+        `${REMEDY_OPTIONS_DESCRIPTION} Multiple may apply. Read remedy_summary for instructions. If missing, consult the CPSC notice using the guidance in source_note.`,
       ),
     remedy_summary: z
       .string()
@@ -180,16 +163,7 @@ const recallSchema = z
         'CPSC incident and injury narrative, or an empty string if absent. Read the narrative before counting incidents: it can say that no injuries or deaths were reported.',
       ),
     products: z
-      .array(
-        z
-          .object({
-            name: z.string().describe('Product name.'),
-            units_recalled: z
-              .string()
-              .describe('Estimated number of units recalled, e.g. "About 2,500".'),
-          })
-          .describe('A product covered by this recall.'),
-      )
+      .array(productSchema)
       .describe('Products covered by this recall. A recall may cover multiple products.'),
     upcs: z
       .array(z.string().describe('UPC code.'))
@@ -208,7 +182,7 @@ const recallSchema = z
     distributors: z
       .array(z.string().describe('Distributor name.'))
       .describe('Distributor company names.'),
-    cpsc_url: z.string().describe('Official CPSC recall page URL for human verification.'),
+    ...noticeSchema.shape,
     images: z
       .array(
         z
@@ -220,9 +194,9 @@ const recallSchema = z
       )
       .describe('Product images from the recall notice.'),
     data_quality_notes: z
-      .array(z.string().describe('One gap found in the CPSC record.'))
+      .array(z.string().describe('One issue observed in the CPSC record.'))
       .describe(
-        'Gaps this server observed in the CPSC record — absent hazard text, absent product entries. Derived from which fields CPSC left empty, not from any judgement about the recall itself. Empty when nothing is missing.',
+        'The server flags absent hazard text, missing product entries, or a malformed cpsc_url. These checks do not assess the recall itself. Empty when no issues were detected.',
       ),
   })
   .describe('A CPSC recall record.');
@@ -232,10 +206,7 @@ type SearchRecall = z.infer<typeof recallSchema>;
 /** Shapes one upstream record for the response. */
 function toSearchRecall(r: RawRecall): SearchRecall {
   const hazards = r.Hazards.map((h) => h.Name).filter(Boolean);
-  const products = r.Products.map((p) => ({
-    name: p.Name,
-    units_recalled: p.NumberOfUnits ?? '',
-  }));
+  const products = r.Products.map(recallProduct);
 
   const data_quality_notes: string[] = [];
   if (hazards.length === 0) {
@@ -262,7 +233,7 @@ function toSearchRecall(r: RawRecall): SearchRecall {
     importers: r.Importers.map((i) => i.Name).filter(Boolean),
     retailers: r.Retailers.map((ret) => ret.Name).filter(Boolean),
     distributors: r.Distributors.map((d) => d.Name).filter(Boolean),
-    cpsc_url: r.URL,
+    ...recallNotice(r.URL, data_quality_notes),
     images: r.Images.map((img) => ({ url: img.URL, caption: img.Caption })),
     data_quality_notes,
   };
@@ -286,7 +257,8 @@ function renderRecallBlock(r: SearchRecall): string {
 
   const productNames = r.products
     .map(
-      (p) => `${md(p.name)} (${p.units_recalled ? md(p.units_recalled) : 'units not specified'})`,
+      (p) =>
+        `${md(p.name)} (${p.units_recalled ? md(p.units_recalled) : 'units not specified'})${renderCategory(p)}`,
     )
     .join('; ');
   lines.push(`**Products:** ${productNames || 'Not specified'}`);
@@ -321,7 +293,7 @@ function renderRecallBlock(r: SearchRecall): string {
   } else {
     lines.push(`**Images:** None`);
   }
-  lines.push(markdownLink('View recall', r.cpsc_url));
+  lines.push(renderNotice('View recall', r));
   if (r.data_quality_notes.length > 0) {
     lines.push(`**Data quality (server-assessed):** ${r.data_quality_notes.join(' ')}`);
   }
@@ -522,7 +494,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         )
         .optional()
         .describe(
-          'Search structured UPCs and numeric candidates in descriptions by full code or trailing digits. Enter 6–14 digits with at most one ASCII space or hyphen between digits. Confirm a hit in the full recall. CPSC rarely lists UPCs, so a miss calls for a brand and product search.',
+          'Search structured UPCs and numeric candidates in descriptions by full code or trailing digits. Enter 6–14 digits with at most one ASCII space or hyphen between digits. Adjacent codes in descriptions count separately. Spacing can be ambiguous, so confirm a hit in the full recall. CPSC rarely lists UPCs, so a miss calls for a brand and product search.',
         ),
       hazard_search: z
         .string()
@@ -587,11 +559,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         .describe(
           'Which products CPSC covers, including those near the lines of other agencies, and which agencies own food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF), with a reminder to search here before routing such a product away.',
         ),
-      source_note: z
-        .string()
-        .describe(
-          'Provenance caveat: recall fields are CPSC record text with HTML markup and character codes converted to plain text, not otherwise edited or verified; check cpsc_url before a consumer-facing decision.',
-        ),
+      source_note: z.string().describe(SOURCE_NOTE),
     }),
 
     enrichment: {

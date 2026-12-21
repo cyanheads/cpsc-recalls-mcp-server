@@ -10,6 +10,9 @@
 import coreConfig from '@cyanheads/mcp-ts-core/vitest.config';
 import { defineConfig, mergeConfig } from 'vitest/config';
 
+// Set before workers start so the UTC feed tests cross a local daylight-saving change.
+process.env.TZ = 'America/Los_Angeles';
+
 const alias = { '@/': new URL('./src/', import.meta.url).pathname };
 
 export default mergeConfig(

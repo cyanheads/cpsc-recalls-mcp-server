@@ -8,6 +8,13 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, markdownImage, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { escapeMarkdown as md } from '@/mcp-server/tools/markdown-escape.js';
 import {
+  noticeSchema,
+  recallNotice,
+  renderNotice,
+  SOURCE_NOTE,
+} from '@/mcp-server/tools/recall-notice.js';
+import { productSchema, recallProduct, renderCategory } from '@/mcp-server/tools/recall-product.js';
+import {
   getCpscRecallService,
   type RecallLookup,
 } from '@/services/cpsc-recall/cpsc-recall-service.js';
@@ -16,10 +23,6 @@ import { REMEDY_OPTIONS_DESCRIPTION } from '@/services/cpsc-recall/remedy-option
 /** Static jurisdiction note included in every response. */
 const JURISDICTION =
   'CPSC covers consumer products — toys, electronics, furniture, appliances, tools, clothing — including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks. Food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.';
-
-/** Static provenance caveat included in every response. */
-const SOURCE_NOTE =
-  'Recall fields are CPSC record text, with HTML markup and character codes converted to plain text; this server does not otherwise edit or verify them. CPSC records occasionally carry missing or inconsistent text. Check cpsc_url before acting on a recall for a consumer-facing decision.';
 
 /** Rendered in place of an upstream narrative field CPSC left null or empty. */
 const ABSENT_TEXT = '_Not provided by CPSC._';
@@ -86,9 +89,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         .describe(
           'Full recall description including product identification details. Model numbers are typically embedded here, not in a structured field. Null when CPSC published the record without a description — rare, but a genuine record can still be complete otherwise.',
         ),
-      cpsc_url: z
-        .string()
-        .describe('Official CPSC recall page — authoritative source for consumers.'),
+      ...noticeSchema.shape,
       consumer_contact: z
         .string()
         .nullable()
@@ -105,23 +106,14 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
       remedy_options: z
         .array(z.string().describe('Remedy type.'))
         .describe(
-          `${REMEDY_OPTIONS_DESCRIPTION} Read remedy_instructions when the list is empty. If instructions are missing too, consult cpsc_url.`,
+          `${REMEDY_OPTIONS_DESCRIPTION} Read remedy_instructions when the list is empty. If instructions are missing too, consult the CPSC notice using the guidance in source_note.`,
         ),
       remedy_instructions: z
         .string()
         .describe('Full remedy instructions — exactly what a consumer should do and how to claim.'),
 
       products: z
-        .array(
-          z
-            .object({
-              name: z.string().describe('Product name.'),
-              units_recalled: z
-                .string()
-                .describe('Estimated number of units recalled, e.g. "About 2,500".'),
-            })
-            .describe('A product covered by this recall.'),
-        )
+        .array(productSchema)
         .describe(
           'Products covered. A recall may include multiple products. Model numbers are often in the description text, not a structured field.',
         ),
@@ -166,9 +158,9 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         .describe('URLs of coordinated recalls by other agencies (e.g., Canada Health).'),
 
       data_quality_notes: z
-        .array(z.string().describe('One gap found in the CPSC record.'))
+        .array(z.string().describe('One issue observed in the CPSC record.'))
         .describe(
-          'Gaps this server observed in the CPSC record — absent description, absent hazard text, absent product entries. Derived from which fields CPSC left empty, not from any judgement about the recall itself. Empty when nothing is missing.',
+          'The server flags a missing description, absent hazard text, missing product entries, or a malformed cpsc_url. These checks do not assess the recall itself. Empty when no issues were detected.',
         ),
 
       cpsc_jurisdiction: z
@@ -176,11 +168,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         .describe(
           'Which products CPSC covers, including those near the lines of other agencies, and which agencies own food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF).',
         ),
-      source_note: z
-        .string()
-        .describe(
-          'Provenance caveat: recall fields are CPSC record text with HTML markup and character codes converted to plain text, not otherwise edited or verified; check cpsc_url before a consumer-facing decision.',
-        ),
+      source_note: z.string().describe(SOURCE_NOTE),
     }),
 
     errors: [
@@ -250,10 +238,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
       const raw = lookup.recall;
 
       const hazards = raw.Hazards.filter((h) => h.Name).map((h) => ({ description: h.Name }));
-      const products = raw.Products.map((p) => ({
-        name: p.Name,
-        units_recalled: p.NumberOfUnits ?? '',
-      }));
+      const products = raw.Products.map(recallProduct);
 
       const data_quality_notes: string[] = [];
       if (!raw.Description?.trim()) {
@@ -274,7 +259,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         last_updated: raw.LastPublishDate.slice(0, 10),
         title: raw.Title,
         description: raw.Description,
-        cpsc_url: raw.URL,
+        ...recallNotice(raw.URL, data_quality_notes),
         consumer_contact: raw.ConsumerContact,
         hazards,
         remedy_options: raw.RemedyOptions.map((o) => o.Option).filter(Boolean),
@@ -342,7 +327,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
       lines.push('## Products Affected (CPSC source text)');
       for (const p of result.products) {
         lines.push(
-          `> - ${md(p.name)} — ${p.units_recalled ? md(p.units_recalled) : 'units not specified'}`,
+          `> - ${md(p.name)} — ${p.units_recalled ? md(p.units_recalled) : 'units not specified'}${renderCategory(p)}`,
         );
       }
       if (result.products.length === 0) {
@@ -437,7 +422,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         lines.push('');
       }
 
-      lines.push(markdownLink('View official CPSC recall page', result.cpsc_url));
+      lines.push(renderNotice('View official CPSC recall page', result));
       lines.push(`Source: ${result.source_note}`);
       lines.push(`CPSC jurisdiction: ${result.cpsc_jurisdiction}`);
 

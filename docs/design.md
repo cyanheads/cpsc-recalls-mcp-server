@@ -51,7 +51,7 @@ Keyless REST access to the CPSC (Consumer Product Safety Commission) recall data
 - **`RecallDescription` filter searches the `Description` field only** — it does NOT search `Title`, `Hazards[].Name`, or any other field. Verified: searching a term that appears only in Title returns 0 results; searching the same term in Description returns correct results.
 - **`RecallNumber` format:** five digits (`"25043"`, `"99162"`, `"83028"`), with a letter suffix `a`–`d` on some 1998–2001 records (`"99003a"`, `"01160c"`). Of 10,058 records (2026-10-29), 111 follow `\d{5}[a-d]`, all from 1998–2001; the other 614 records from those years and all 1,423 from 1973–1997 are plain `\d{5}`, like every record since. The 111 form 50 families that share a five-digit base: each member is a separate recall, usually issued the same day (three families span two dates), and no base number is itself a record. The API's `RecallNumber` filter is a case-insensitive substring match returned in no stable order, so the bare base of a family returns every lettered member.
 - `Products` array can have **multiple entries per recall** (817 of 9,828 records in full dataset have 2+ products). `ProductUPCs` is at the recall level (not per-product) — when a multi-product recall has UPCs, those UPCs are ambiguous as to which product they belong to.
-- Field sparsity is high: `SoldAtLabel` (always null), `HazardType`/`HazardTypeID` (always empty), `CategoryID` (always empty), `CompanyID` on manufacturer/retailer objects (always empty), `Products[].Model` (almost always empty — rare exceptions exist but weren't found in probing 2020–2025 data), `Products[].Description` (always empty in full dataset), `ProductUPCs` (present on ~4% of records — 13/324 in 2023, 1/25 in Jan 2025 sample)
+- Field sparsity is high: `SoldAtLabel` (always null), `HazardType`/`HazardTypeID` (always empty), `CompanyID` on manufacturer/retailer objects (always empty), `Products[].Model` (almost always empty — rare exceptions exist but weren't found in probing 2020–2025 data), `Products[].Description` (always empty in full dataset), `ProductUPCs` (present on ~4% of records — 13/324 in 2023, 1/25 in Jan 2025 sample)
 
 ---
 
@@ -86,13 +86,17 @@ RemedyOptions     array       [ { Option: string } ] — source values may inclu
 
 `Products` array item:
 ```
-Name              string      product name (always present)
+Name              string      product name, sometimes blank
 Description       string      always empty in full dataset — do not expose
 Model             string      almost always empty (even for Samsung Note7 — model info is in Description text instead)
-Type              string      usually empty
-CategoryID        string      always empty
+Type              string      product classification when supplied
+CategoryID        string      category identifier, e.g. "2122", or empty
 NumberOfUnits     string      narrative, e.g. "About 2,500"
 ```
+
+**Classification.** Search and detail keep `type` and `category_id` on each product. Either string may be absent. Recall `95129` identifies footwear by category even though both name and quantity are empty. The recent feed returns names only.
+
+**Notice links.** All tools retain the exact `cpsc_url` as evidence. A malformed URL gets a `data_quality_notes` entry. Only a scheme-prefix repair that yields an HTTPS URL on `www.cpsc.gov` or `cpsc.gov` earns a separate `cpsc_url_corrected` link. The server labels the correction because a syntactically valid address does not verify a notice.
 
 **Multi-product recalls:** 817 of 9,828 records in the full dataset have 2+ entries in `Products`. The output schema must support `products` as an array (not a single object). When a multi-product recall also has `ProductUPCs`, those UPCs are at the recall level and cannot be attributed to individual products — callers should treat them as applying to the entire recall.
 
@@ -390,13 +394,13 @@ CPSC jurisdiction: {cpsc_jurisdiction}
 
 **Upstream endpoint:** `GET https://www.saferproducts.gov/RestWebServices/Recall?format=json&RecallDateStart={start}&RecallDateEnd={end}`
 
-The no-filter endpoint returns all 9,828 records — too large to be useful. This tool always applies a date window, defaulting to the last 30 days.
+CPSC includes both date bounds. Count today as one UTC calendar date and subtract `days - 1` in UTC to find the first date. This keeps the default window at 30 dates across daylight-saving transitions.
 
 **Original input sketch:**
 ```ts
 z.object({
   days: z.number().int().min(1).max(365).default(30)
-    .describe('Look back this many days from today. Defaults to 30. Use 7 for a weekly digest, 90 for a quarterly review.'),
+    .describe('Count this many UTC calendar days including today. Defaults to 30. Use 7 for a weekly digest, 90 for a quarterly review.'),
   limit: z.number().int().min(1).max(100).default(20)
     .describe('Maximum number of recalls to return. Defaults to 20.'),
 })
@@ -486,7 +490,7 @@ Each method:
 4. Parses JSON array
 5. Returns raw array (normalization happens in tool handlers)
 
-**Superseded:** the service now converts the HTML residue in CPSC text to plain text before returning. Every string field, nested entries included, has its character references decoded and its tags removed (`normalize-text.ts`), so all three tools and the search word check see the same text. The field shaping below still happens in the tool handlers. A transient provider-failure error row also gets one retry in the service (see *Design Decisions*).
+**Superseded:** the service now converts the HTML residue in CPSC text to plain text before returning. Every text field, nested entries included, except URL values, has its character references decoded and its tags removed (`normalize-text.ts`), so all three tools and the search word check see the same text. The field shaping below still happens in the tool handlers. A transient provider-failure error row also gets one retry in the service (see *Design Decisions*).
 
 **Superseded:** every method takes the request `Context` as its last argument. `getByNumber(recallNumber, ctx)` returns `Promise<RecallLookup>`: `{ recall }` for the row whose `RecallNumber` equals the request case-insensitively, or `{ recall: null, otherNumbers }` with the numbers of the other rows CPSC returned, sorted. `withRetry` (up to 3 retries, backoff from 500 ms) runs under one 50 s deadline per call that also bounds each attempt's 30 s timeout and the reordered provider-failure query (see *Design Decisions*).
 
@@ -495,13 +499,13 @@ Each method:
 - `Hazards[].Name` → extract to `string[]`, drop empty `HazardType`/`HazardTypeID`
 - `Remedies[].Name` → join if multiple (observed: always exactly 1 entry in practice — never 0, never >1 across all probed data)
 - `RemedyOptions[].Option` → extract nonempty source values to `string[]`, including unclassified text
-- `Products[]` → map to `{ name, units: NumberOfUnits }` — drop empty Model/Type/CategoryID/Description (Description is always empty in full dataset)
+- `Products[]` → preserve order and map `Name` and `NumberOfUnits` to `name` and `units_recalled`. Include `Type` as `type` and `CategoryID` as `category_id` independently when populated.
 - `Manufacturers[].Name`, `Retailers[].Name`, etc. → extract name strings, drop empty CompanyID
 - `ManufacturerCountries[].Country` → extract to `string[]`
 - `ProductUPCs[].UPC` → extract to `string[]` at the **recall level** (not per-product — the API stores UPCs as a top-level array, unattributed to individual products)
 - `Injuries[].Name` → join the source entries in search rows and detail. Missing narrative stays an empty string.
 - `Inconjunctions[].URL` → extract to `string[]`
-- `SoldAtLabel`, `HazardType`, `HazardTypeID`, `CategoryID`, `CompanyID`, `RecallID`, `Products[].Description` → **omit entirely** from output (always null/empty in full dataset)
+- `SoldAtLabel`, `HazardType`, `HazardTypeID`, `CompanyID`, `RecallID`, `Products[].Description` → omit from output
 
 ---
 
@@ -517,7 +521,7 @@ Each method:
 | Remedy instructions | `Remedy` | `remedy` matches every word against free-text instructions. |
 | Remedy category | `RemedyOption` | `remedy_option` trims and folds case to one of Refund, Repair, Replace, New Instructions, Dispose, Label, No Remedy Available, or Inspect. The upstream substring filter narrows candidates, then the server checks an exact category in `RemedyOptions[].Option`. Blank input is unset. For unclassified records, search the instructions with `remedy`. |
 | Incident narrative | `Injury` | `injury_search` sends one safe word upstream and checks every word against `Injuries[].Name` locally. Read the narrative to distinguish a report from a denial. Missing narratives cannot match. |
-| UPC | Client-side | `upc` accepts 6–14 ASCII digits with optional single ASCII spaces or hyphens between digits. It matches complete numeric candidates from structured UPCs and descriptions. Full-code comparisons ignore leading zero padding, while suffix comparisons preserve the caller's digits. A source candidate may exceed 14 digits. Confirm description candidates in the full recall and fall back to brand and product search when coverage is sparse. |
+| UPC | Client-side | `upc` accepts 6–14 ASCII digits with optional single ASCII spaces or hyphens between digits. It matches complete numeric candidates from structured UPCs and descriptions. Full-code comparisons ignore leading zero padding, while suffix comparisons preserve the caller's digits. A source candidate may exceed 14 digits. Scan adjacent barcodes as distinct candidates so a suffix cannot cross the boundary between two codes. Confirm description candidates in the full recall and fall back to brand and product search when coverage is sparse. |
 
 ---
 
@@ -594,5 +598,5 @@ No tool makes more than one upstream call. The API design makes multi-call workf
 | `cpsc_get_recall` matches the recall number exactly | CPSC's `RecallNumber` filter is a case-insensitive substring match returned in no stable order, so the bare base of a lettered family (`01160`) returned whichever separate lettered recall came first. Every one of the 50 lettered families has two or more members and no base number is itself a record, so a base is never the caller's recall. The service keeps only the row whose number equals the request, compared case-insensitively; when none does, `not_found` carries a hint naming the other numbers CPSC returned (`01160a, 01160b, 01160c are separate recalls, not parts of one recall`) from the same response, with no extra request. The declared `not_found` contract is unchanged. |
 | One 50 s deadline per tool call | Each attempt had its own 30 s timeout, and `withRetry` (up to 3 retries, 500/1,000/2,000 ms backoff ±25%) plus the reordered provider-failure query could hold a call for about 249 s, far past the MCP SDK's default 60 s client timeout, so the caller saw a transport timeout instead of this server's error. One 50 s budget, measured from the start of the fetch, now covers every attempt, every backoff, and the reordered query, which gets what remains; each attempt's timeout is the lesser of 30 s and that remainder, and its signal also bounds the body read. Expiry surfaces from all three tools as retryable `upstream_error`, 10 s inside the client default. Caller cancellation stays a cancellation, never an expiry or a result, and a query that returned a provider-failure row is still never requested again. |
 | Oversized `limit` served at the page cap | The original 200/100 page ceilings and 10,000 input maximum were superseded. The current caps are 500 search and 1,000 recent. Default schemas advertise a positive integer, and a requested value above the cap is clamped, logged, and counted. The page includes a cap notice naming the next offset only if matches remain. `CPSC_CLAMP_LIMITS=false` advertises and enforces each cap at validation. |
-| `SoldAtLabel` / `HazardType` / `HazardTypeID` / `CompanyID` / `CategoryID` / `Products[].Description` omitted from output | Verified always null or empty across the full dataset. Including them adds noise without value. If the API populates them in the future, the normalization layer will need updating — noted in service comments. |
+| `SoldAtLabel` / `HazardType` / `HazardTypeID` / `CompanyID` / `Products[].Description` omitted from output | Verified always null or empty across the full dataset. Including them adds noise without value. If the API populates them in the future, the normalization layer will need updating — noted in service comments. |
 | UPCs are recall-level, not per-product — UPC-to-product attribution is ambiguous for multi-product recalls | `ProductUPCs` is a top-level array on the recall record, not nested under individual `Products[]` entries. Verified with 9 multi-product recalls that also have UPCs: all UPCs appear at the top level without per-product attribution. Output design reflects this — UPCs are shown at the recall level, not per-product. |

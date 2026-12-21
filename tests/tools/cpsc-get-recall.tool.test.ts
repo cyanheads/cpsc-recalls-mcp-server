@@ -502,6 +502,90 @@ describe('cpsc_get_recall', () => {
    */
   describe('wire contract', () => {
     it.each([
+      'https://cpsc.gov.example.org/a',
+      'https://cpsc.gov@evil.example/a',
+      'https://user@cpsc.gov/a',
+      'https://@cpsc.gov/a',
+      'https://%63psc.gov/a',
+      'https://cpsc.gov:443/a',
+      'https://cpsc.gov\\other',
+      'https://cpsc.\ngov/a',
+      'https://cpsc.gov/a\tb',
+      'hhttps:/www.cpsc.gov./a',
+      'ftp://cpsc.gov/a',
+      '//cpsc.gov/a',
+      '',
+    ])('flags %j without suggesting a destination', async (URL) => {
+      mockGetByNumber.mockResolvedValueOnce(found({ URL }));
+      const result = await runToolContract(cpscGetRecall, { recall_number: '25043' });
+      expect(result.structuredContent).toMatchObject({
+        cpsc_url: URL,
+        data_quality_notes: [expect.stringContaining('cpsc_url')],
+      });
+      expect(result.structuredContent).not.toHaveProperty('cpsc_url_corrected');
+      expect(wireText(result)).toContain('cpsc_url');
+      expect(wireText(result)).not.toContain('[View official');
+    });
+
+    it.each([
+      ['hhttps://www.cpsc.gov/a', 'https://www.cpsc.gov/a'],
+      ['https:/www.cpsc.gov/b', 'https://www.cpsc.gov/b'],
+      ['http://cpsc.gov/c', 'https://cpsc.gov/c'],
+      ['hhhttp:///cpsc.gov/D E?q=1#f', 'https://cpsc.gov/D E?q=1#f'],
+    ])('repairs only the scheme prefix of %s', async (URL, corrected) => {
+      mockGetByNumber.mockResolvedValueOnce(found({ URL }));
+      const result = await runToolContract(cpscGetRecall, { recall_number: '25043' });
+      expect(result.structuredContent).toMatchObject({
+        cpsc_url: URL,
+        cpsc_url_corrected: corrected,
+        data_quality_notes: [expect.stringContaining('cpsc_url')],
+      });
+      expect(wireText(result)).toContain(URL);
+      expect(wireText(result)).toContain(`[View official CPSC recall page](<${corrected}>)`);
+      expect(wireText(result)).toContain('server-derived');
+    });
+
+    it('keeps independent classifications with their own products and UPCs with the recall', async () => {
+      mockGetByNumber.mockResolvedValueOnce(
+        found({
+          Products: [
+            { Name: '', NumberOfUnits: '', Type: 'Shoes, Sandals & Boots', CategoryID: '2122' },
+            { Name: 'A', NumberOfUnits: '12', Type: 'Toy *Figures*', CategoryID: ' ' },
+            { Name: 'B', NumberOfUnits: '3', Type: ' ', CategoryID: '001' },
+            { Name: 'C', NumberOfUnits: '2' },
+          ],
+        }),
+      );
+      const result = await runToolContract(cpscGetRecall, { recall_number: '25043' });
+      expect(result.structuredContent).toEqual(
+        expect.objectContaining({
+          upcs: ['012345678901'],
+          products: [
+            { name: '', units_recalled: '', type: 'Shoes, Sandals & Boots', category_id: '2122' },
+            { name: 'A', units_recalled: '12', type: 'Toy *Figures*' },
+            { name: 'B', units_recalled: '3', category_id: '001' },
+            { name: 'C', units_recalled: '2' },
+          ],
+        }),
+      );
+      expect(wireText(result)).toContain('Type: Shoes, Sandals & Boots · Category ID: 2122');
+      expect(wireText(result)).toContain('A — 12 · Type: Toy \\*Figures\\*\n');
+      expect(wireText(result)).toContain('B — 3 · Category ID: 001\n');
+      expect(wireText(result)).toContain('012345678901');
+    });
+
+    it.each(['https://cpsc.gov/Recalls/A B', 'HTTPS://WWW.CPSC.GOV/Recalls/ABC'])(
+      'keeps official %s unchanged',
+      async (URL) => {
+        mockGetByNumber.mockResolvedValueOnce(found({ URL }));
+        const result = await runToolContract(cpscGetRecall, { recall_number: '25043' });
+        expect(result.structuredContent).toMatchObject({ cpsc_url: URL, data_quality_notes: [] });
+        expect(result.structuredContent).not.toHaveProperty('cpsc_url_corrected');
+        expect(wireText(result)).toContain(`[View official CPSC recall page](<${URL}>)`);
+      },
+    );
+
+    it.each([
       ['25-036', '25036'],
       [' 25036 ', '25036'],
       ['25036', '25036'],
