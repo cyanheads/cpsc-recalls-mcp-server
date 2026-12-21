@@ -17,6 +17,7 @@ const tools: AnyToolDef[] = [];
 await createApp({
   name: 'cpsc-recalls-mcp-server',
   title: 'cpsc-recalls-mcp-server',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * Every tool is a single-shot read against the CPSC API — nothing gates on
    * `ctx.requestInput`, so no caller needs a session to answer a mid-handler prompt.
