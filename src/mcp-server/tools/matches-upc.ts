@@ -17,7 +17,7 @@ const NUMBER =
 
 /** Preserve suffix width. Ignore zero padding only for full-code equality. */
 export function matchesUpc(
-  recall: RawRecall,
+  recall: Pick<RawRecall, 'ProductUPCs' | 'Description'>,
   query: { digits: string; unpadded: string },
 ): boolean {
   const matches = (digits: string) =>

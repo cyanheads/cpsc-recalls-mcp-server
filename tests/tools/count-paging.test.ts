@@ -50,4 +50,13 @@ it('records one clamp per oversized call even when no continuation is needed', (
     ['Recall page limit clamped', { tool: 'cpsc_search_recalls', requested: 501, cap: 500 }],
     ['Recall page limit clamped', { tool: 'cpsc_get_recent', requested: 10_000, cap: 1_000 }],
   ]);
+
+  const penalties = createCountPaging('cpsc_search_penalties', 500, true, 'penalties');
+  const clampedPenalties = penalties.slice(
+    Array.from({ length: 501 }, (_, i) => i),
+    { limit: 600, offset: 0 },
+    ctx,
+  );
+  expect(clampedPenalties.capNotice).toContain('500 of the 600 requested penalties');
+  expect(clampedPenalties.capNotice).toContain('at most 500 penalties');
 });

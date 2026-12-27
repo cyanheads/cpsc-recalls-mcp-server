@@ -6,12 +6,18 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
 
-type ListTool = 'cpsc_search_recalls' | 'cpsc_get_recent';
+export type ListTool =
+  'cpsc_search_recalls' | 'cpsc_get_recent' | 'cpsc_search_penalties' | 'cpsc_search_reports';
 
 let clampCounter: ReturnType<typeof createCounter> | undefined;
 
 /** Builds the input schema and paging policy for one list tool at startup. */
-export function createCountPaging(toolName: ListTool, cap: number, clampLimits: boolean) {
+export function createCountPaging(
+  toolName: ListTool,
+  cap: number,
+  clampLimits: boolean,
+  itemNoun = 'recalls',
+) {
   const positive = z.number().min(1);
   const bounded = clampLimits ? positive : positive.max(cap);
   // Zod's .int() rejects unsafe integers. A request above the cap only needs comparison.
@@ -21,8 +27,8 @@ export function createCountPaging(toolName: ListTool, cap: number, clampLimits: 
     .meta({
       type: 'integer',
       description: clampLimits
-        ? `Maximum recalls to return. Defaults to 20. A page holds at most ${cap} recalls. A larger limit is clamped to ${cap}, with a notice when more recalls remain.`
-        : `Maximum recalls to return. Defaults to 20 and accepts up to ${cap}.`,
+        ? `Maximum ${itemNoun} to return. Defaults to 20. A page holds at most ${cap} ${itemNoun}. A larger limit is clamped to ${cap}, with a notice when more ${itemNoun} remain.`
+        : `Maximum ${itemNoun} to return. Defaults to 20 and accepts up to ${cap}.`,
     });
 
   return {
@@ -31,6 +37,7 @@ export function createCountPaging(toolName: ListTool, cap: number, clampLimits: 
       matches: readonly T[],
       input: { limit: number; offset: number },
       ctx: Pick<Context, 'log'>,
+      noun = itemNoun,
     ) {
       const { limit: requested, offset } = input;
       const clamped = clampLimits && requested > cap;
@@ -51,7 +58,7 @@ export function createCountPaging(toolName: ListTool, cap: number, clampLimits: 
       const hasMore = nextOffset < matches.length;
       const capNotice =
         clamped && hasMore
-          ? `Returned ${cap} of the ${requested} requested recalls: a page holds at most ${cap} recalls. Continue with offset ${nextOffset} for the rest.`
+          ? `Returned ${cap} of the ${requested} requested ${noun}: a page holds at most ${cap} ${noun}. Continue with offset ${nextOffset} for the rest.`
           : undefined;
 
       return { rows, hasMore, capNotice };
