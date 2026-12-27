@@ -9,10 +9,13 @@ import { gfm, gfmHtml } from 'micromark-extension-gfm';
 import { describe, expect, it } from 'vitest';
 import { cpscGetRecall } from '@/mcp-server/tools/definitions/cpsc-get-recall.tool.js';
 import { cpscGetRecent } from '@/mcp-server/tools/definitions/cpsc-get-recent.tool.js';
+import { cpscSearchPenalties } from '@/mcp-server/tools/definitions/cpsc-search-penalties.tool.js';
 import { cpscSearchRecalls } from '@/mcp-server/tools/definitions/cpsc-search-recalls.tool.js';
+import { cpscSearchReports } from '@/mcp-server/tools/definitions/cpsc-search-reports.tool.js';
 import { escapeMarkdown } from '@/mcp-server/tools/markdown-escape.js';
 
 const record = {
+  notice_type: 'recall' as const,
   recall_number: '25043',
   recall_date: '2025-03-15',
   last_updated: '2025-03-20',
@@ -264,5 +267,131 @@ describe.each([
       expect(visible(html)).toContain('Model see www.example.com/a*b* now');
       expect(hrefs(html)).toContain('http://www.example.com/a*b');
     }
+  });
+
+  it('renders new search fields, stop-use warnings, penalties, and incident reports with exact CommonMark/GFM fidelity', () => {
+    const searchWithExtras = cpscSearchRecalls.format!(
+      cpscSearchRecalls.output.parse({
+        ...page,
+        recalls: [
+          {
+            ...record,
+            hazards: ['Burn hazard'],
+            manufacturer_countries: ['Vietnam (MMA008)'],
+            coordinated_recalls: ['https://x.gov/another recall'],
+          },
+          {
+            notice_type: 'warning',
+            warning_number: '25327',
+            superseded_by_recall: '26792',
+            recall_date: '2025-06-05',
+            title: 'Model_W *Alert*',
+            description: 'Batch 1HFVE05**W9999\n- Warning_W',
+            hazards: ['Fire hazard'],
+            remedy_summary: 'Stop using immediately.',
+            injuries: 'None reported',
+            products: [{ name: 'Model_W *Alert*', units_recalled: 'About 1,000' }],
+            upcs: [],
+            manufacturers: [],
+            importers: [],
+            retailers: [],
+            distributors: [],
+            manufacturer_countries: ['China'],
+            cpsc_url_corrected: 'https://www.cpsc.gov/Warnings/2025/Model-W-Alert',
+            images: [],
+            coordinated_recalls: [],
+            data_quality_notes: [],
+          },
+        ],
+        counts: {
+          by_year: [{ year: '2025', recalls: 2 }],
+          by_remedy_option: [{ option: 'Refund', recalls: 1 }],
+          by_country: [{ country: 'Vietnam', recalls: 1 }],
+        },
+        warnings_found: 1,
+        listing_date: '2026-12-21',
+        total_found: 2,
+      }),
+    );
+    const searchHtml = render(
+      searchWithExtras.map((block) => (block.type === 'text' ? block.text : '')).join(''),
+    );
+    expect(visible(searchHtml)).toContain('Vietnam (MMA008)');
+    expect(visible(searchHtml)).toContain('Batch 1HFVE05**W9999');
+    expect(visible(searchHtml)).toContain('26792');
+    expect(hrefs(searchHtml)).toContain('https://x.gov/another%20recall');
+    expect(hrefs(searchHtml)).toContain('https://www.cpsc.gov/Warnings/2025/Model-W-Alert');
+
+    const penaltiesBlocks = cpscSearchPenalties.format!(
+      cpscSearchPenalties.output.parse({
+        penalties: [
+          {
+            company: 'Acme_Co *USA*',
+            penalty_type: 'civil',
+            penalty_date: '2025-05-01',
+            fiscal_year: '2025',
+            statute: 'CPSA',
+            fine_usd: 2_500_000,
+            product_categories: [{ type: 'Home *Appliances*', category_id: '1200' }],
+            release_title: 'Acme_Co *Settles* Penalty',
+            release_url: 'https://www.cpsc.gov/Newsroom/News-Releases/2025/acme penalty',
+          },
+        ],
+        total_found: 1,
+        truncated: false,
+        offset: 0,
+        has_more: false,
+        cpsc_jurisdiction: record.cpsc_jurisdiction,
+        source_note: 'CPSC enforcement records',
+      }),
+    );
+    const penaltiesHtml = render(
+      penaltiesBlocks.map((block) => (block.type === 'text' ? block.text : '')).join(''),
+    );
+    expect(visible(penaltiesHtml)).toContain('Acme_Co *USA*');
+    expect(visible(penaltiesHtml)).toContain('$2,500,000');
+    expect(hrefs(penaltiesHtml)).toContain(
+      'https://www.cpsc.gov/Newsroom/News-Releases/2025/acme%20penalty',
+    );
+
+    const reportsBlocks = cpscSearchReports.format!(
+      cpscSearchReports.output.parse({
+        reports: [
+          {
+            report_number: '20250501-00001-99999',
+            report_date: '2025-04-28',
+            publication_date: '2025-05-01',
+            submitter_category: 'Consumer',
+            product_description: 'Heater Model_H *Deluxe*',
+            product_category: 'Appliances',
+            product_type: 'Space Heaters (0348)',
+            manufacturer: 'Heat_Co',
+            brand: 'Warm*Pro*',
+            model: 'H_100**X',
+            incident_description: 'Serial 1HFVE05**R1234\n- Sparked at plug',
+            severity: 'Incident, No Injury',
+            victim_age: 'Under 1 year',
+            company_comments: 'Investigating Model_H *Deluxe*',
+            associated_report_numbers: '20250501-00002-99999',
+          },
+        ],
+        total_found: 1,
+        counts_by_severity: [{ severity: 'Incident, No Injury', reports: 1 }],
+        counts_by_year: [{ year: '2025', reports: 1 }],
+        truncated: false,
+        offset: 0,
+        has_more: false,
+        disclaimer: 'Unverified report disclaimer.',
+        cpsc_jurisdiction: record.cpsc_jurisdiction,
+        source_note: 'SaferProducts.gov',
+      }),
+    );
+    const reportsHtml = render(
+      reportsBlocks.map((block) => (block.type === 'text' ? block.text : '')).join(''),
+    );
+    expect(visible(reportsHtml)).toContain('Serial 1HFVE05**R1234');
+    expect(visible(reportsHtml)).toContain('Warm*Pro*');
+    expect(visible(reportsHtml)).toContain('H_100**X');
+    expect(visible(reportsHtml)).toContain('Investigating Model_H *Deluxe*');
   });
 });

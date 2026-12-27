@@ -15,16 +15,48 @@ import {
   createCpscGetRecall,
 } from '@/mcp-server/tools/definitions/cpsc-get-recall.tool.js';
 import { cpscGetRecent } from '@/mcp-server/tools/definitions/cpsc-get-recent.tool.js';
+import { cpscSearchPenalties } from '@/mcp-server/tools/definitions/cpsc-search-penalties.tool.js';
 import { cpscSearchRecalls } from '@/mcp-server/tools/definitions/cpsc-search-recalls.tool.js';
+import { cpscSearchReports } from '@/mcp-server/tools/definitions/cpsc-search-reports.tool.js';
 
 vi.mock('@/services/cpsc-recall/cpsc-recall-service.js', () => ({
   getCpscRecallService: vi.fn(),
   initCpscRecallService: vi.fn(),
 }));
 
-import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
+vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/services/cpsc-recall/cpsc-listing-service.js')>();
+  return {
+    ...actual,
+    getCpscListingService: vi.fn(),
+    initCpscListingService: vi.fn(),
+    shutdownCpscListingService: vi.fn(),
+  };
+});
 
-const tools = [cpscSearchRecalls, cpscGetRecall, cpscGetRecent] as const;
+vi.mock('@/services/cpsc-penalty/cpsc-penalty-service.js', () => ({
+  getCpscPenaltyService: vi.fn(),
+  initCpscPenaltyService: vi.fn(),
+}));
+
+vi.mock('@/services/cpsc-reports/cpsc-reports-service.js', () => ({
+  getCpscReportsService: vi.fn(),
+  initCpscReportsService: vi.fn(),
+}));
+
+import { getCpscPenaltyService } from '@/services/cpsc-penalty/cpsc-penalty-service.js';
+import { getCpscListingService } from '@/services/cpsc-recall/cpsc-listing-service.js';
+import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
+import { getCpscReportsService } from '@/services/cpsc-reports/cpsc-reports-service.js';
+
+const tools = [
+  cpscSearchRecalls,
+  cpscGetRecall,
+  cpscGetRecent,
+  cpscSearchPenalties,
+  cpscSearchReports,
+] as const;
 
 const sourceOf = (relative: string) =>
   readFileSync(new URL(`../../src/${relative}`, import.meta.url), 'utf8');
@@ -33,6 +65,8 @@ const SOURCE_FILES = [
   'mcp-server/tools/definitions/cpsc-search-recalls.tool.ts',
   'mcp-server/tools/definitions/cpsc-get-recall.tool.ts',
   'mcp-server/tools/definitions/cpsc-get-recent.tool.ts',
+  'mcp-server/tools/definitions/cpsc-search-penalties.tool.ts',
+  'mcp-server/tools/definitions/cpsc-search-reports.tool.ts',
   'index.ts',
 ];
 
@@ -91,9 +125,16 @@ describe('advertised text', () => {
   it('collects strings from every tool, schema, error entry, and the instructions', () => {
     const labels = new Set(advertisedStrings().map(([label]) => label.split(' ')[0]));
     expect(labels).toEqual(
-      new Set(['instructions', 'cpsc_search_recalls', 'cpsc_get_recall', 'cpsc_get_recent']),
+      new Set([
+        'instructions',
+        'cpsc_search_recalls',
+        'cpsc_get_recall',
+        'cpsc_get_recent',
+        'cpsc_search_penalties',
+        'cpsc_search_reports',
+      ]),
     );
-    expect(advertisedStrings().length).toBeGreaterThan(80);
+    expect(advertisedStrings().length).toBeGreaterThan(120);
   });
 
   it('describes behavior, never routing or provider mechanics', () => {
@@ -124,6 +165,8 @@ describe('advertised text', () => {
     expect(instructions).toContain('at least one filter');
     expect(instructions).toContain('cpsc_get_recent');
     expect(instructions).toContain('cpsc_get_recall');
+    expect(instructions).toContain('cpsc_search_penalties');
+    expect(instructions).toContain('cpsc_search_reports');
     expect(instructions).toContain('CPSC jurisdiction');
   });
 
@@ -143,7 +186,13 @@ describe('advertised text', () => {
       title_search: ['title'],
       description_search: ['description'],
       remedy: ['remedy instructions'],
-      hazard_search: ['hazard descriptions', 'product names', 'remedy instructions'],
+      injury_search: ['incident and injury narrative'],
+      hazard_search: [
+        'hazard descriptions',
+        'product names',
+        'remedy instructions',
+        'recall titles',
+      ],
     };
     for (const [filter, fields] of Object.entries(fieldNamed)) {
       it(`says which recall fields ${filter} matches, that every word must appear, and how a word matches`, () => {
@@ -171,15 +220,17 @@ describe('advertised text', () => {
     });
 
     it('states each page cap and when a larger limit produces a notice', () => {
-      for (const [def, cap] of [
-        [cpscSearchRecalls, 500],
-        [cpscGetRecent, 1_000],
+      for (const [def, cap, noun] of [
+        [cpscSearchRecalls, 500, 'recalls'],
+        [cpscGetRecent, 1_000, 'recalls'],
+        [cpscSearchPenalties, 500, 'penalties'],
+        [cpscSearchReports, 200, 'reports'],
       ] as const) {
         const limit = (
           z.toJSONSchema(def.input).properties as Record<string, { description: string }>
         ).limit;
-        expect(limit?.description).toContain(`A page holds at most ${cap} recalls`);
-        expect(limit?.description).toContain('with a notice when more recalls remain');
+        expect(limit?.description).toContain(`A page holds at most ${cap} ${noun}`);
+        expect(limit?.description).toContain(`with a notice when more ${noun} remain`);
       }
     });
 
@@ -188,11 +239,16 @@ describe('advertised text', () => {
      * the offset guidance must step by the count the previous page returned.
      */
     it('pages offset by the number returned, never by a fixed limit step', () => {
-      for (const def of [cpscSearchRecalls, cpscGetRecent]) {
+      for (const [def, noun] of [
+        [cpscSearchRecalls, 'recalls'],
+        [cpscGetRecent, 'recalls'],
+        [cpscSearchPenalties, 'penalties'],
+        [cpscSearchReports, 'reports'],
+      ] as const) {
         const offset = (
           z.toJSONSchema(def.input).properties as Record<string, { description: string }>
         ).offset;
-        expect(offset?.description).toContain('number of recalls the previous page returned');
+        expect(offset?.description).toContain(`number of ${noun} the previous page returned`);
         expect(offset?.description).not.toMatch(/offset 0, 20, 40/);
       }
     });
@@ -241,6 +297,46 @@ describe('advertised text', () => {
         getByNumber: vi.fn().mockResolvedValue({ recall: makeRaw() }),
         getRecent: vi.fn().mockResolvedValue([makeRaw()]),
       } as never);
+      vi.mocked(getCpscListingService).mockReturnValue({
+        getMissingRecallsForList: vi.fn().mockResolvedValue({ recalls: [] }),
+        lookupMissingRecall: vi.fn().mockResolvedValue(null),
+        getWarnings: vi.fn().mockResolvedValue({ warnings: [], crossLinksUnavailable: false }),
+        getWarningsForRecallCount: vi.fn().mockResolvedValue({ warnings: [], unavailable: false }),
+        lookupWarningByNumber: vi
+          .fn()
+          .mockResolvedValue({ warning: null, crossLinksUnavailable: false }),
+        shutdown: vi.fn().mockResolvedValue(undefined),
+      } as never);
+      vi.mocked(getCpscPenaltyService).mockReturnValue({
+        listPenalties: vi.fn().mockResolvedValue([
+          {
+            company: 'ACME Corp',
+            penalty_type: 'civil',
+            penalty_date: '2025-03-15',
+            fiscal_year: '2025',
+            statute: 'CPSA',
+            fine_usd: 1_000_000,
+            product_categories: [{ type: 'Toys', category_id: '1300' }],
+            release_title: 'ACME Penalty',
+            release_url: 'https://www.cpsc.gov/Newsroom/News-Releases/2025/acme',
+          },
+        ]),
+      } as never);
+      vi.mocked(getCpscReportsService).mockReturnValue({
+        search: vi.fn().mockResolvedValue([
+          {
+            report_number: '20250315-00001-12345',
+            report_date: '2025-03-10',
+            publication_date: '2025-03-15',
+            submitter_category: 'Consumer',
+            product_description: 'ACME Widget',
+            product_category: 'Toys',
+            product_type: 'Toys (1300)',
+            incident_description: 'Widget overheated.',
+            severity: 'Incident, No Injury',
+          },
+        ]),
+      } as never);
     });
 
     const wire = async () => {
@@ -248,6 +344,8 @@ describe('advertised text', () => {
         runToolContract(cpscSearchRecalls, { title_search: 'widget' }),
         runToolContract(cpscGetRecall, { recall_number: '25043' }),
         runToolContract(cpscGetRecent, { days: 7 }),
+        runToolContract(cpscSearchPenalties, { company: 'ACME' }),
+        runToolContract(cpscSearchReports, { query: 'widget' }),
       ]);
       return results.map((result) => ({
         jurisdiction: (result.structuredContent as { cpsc_jurisdiction: string }).cpsc_jurisdiction,
@@ -256,13 +354,15 @@ describe('advertised text', () => {
     };
 
     it('renders the same "CPSC jurisdiction:" line on every tool, matching structuredContent', async () => {
-      const [search, recall, recent] = await wire();
+      const [search, recall, recent, penalties, reports] = await wire();
 
-      for (const surface of [search, recall, recent]) {
+      for (const surface of [search, recall, recent, penalties, reports]) {
         expect(surface?.text).toContain(`CPSC jurisdiction: ${surface?.jurisdiction}`);
         expect(surface?.text).not.toContain('CPSC covers: CPSC covers');
       }
       expect(recent?.jurisdiction).toBe(recall?.jurisdiction);
+      expect(penalties?.jurisdiction).toBe(recall?.jurisdiction);
+      expect(reports?.jurisdiction).toBe(recall?.jurisdiction);
       expect(search?.jurisdiction).toBe(
         `${recall?.jurisdiction} Search here before routing a product near one of those lines to another agency.`,
       );
