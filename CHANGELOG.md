@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Add stop-use product safety warnings, supplemental recalls, enforcement penalties, and SaferProducts.gov incident reports, plus country filtering, counts, 4-field hazard search, and normalized text matching.
+
 ## [0.3.3](changelog/0.3.x/0.3.3.md) — 2026-12-21
 
 Search and recall details now show CPSC classifications even when a product has no name. Barcode searches distinguish adjacent codes, and recent feeds count exact UTC calendar days.

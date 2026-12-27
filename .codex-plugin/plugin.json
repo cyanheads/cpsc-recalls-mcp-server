@@ -1,6 +1,6 @@
 {
   "name": "cpsc-recalls-mcp-server",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Search and retrieve US consumer product recalls, stop-use safety warnings, enforcement penalties, and SaferProducts.gov incident reports from the CPSC via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",

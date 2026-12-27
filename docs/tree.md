@@ -1,6 +1,6 @@
 # cpsc-recalls-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 15:14:14
+Generated on: 2026-12-27 20:11:37
 
 ```text
 cpsc-recalls-mcp-server/
@@ -27,6 +27,7 @@ cpsc-recalls-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -135,7 +136,6 @@ cpsc-recalls-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -151,37 +151,64 @@ cpsc-recalls-mcp-server/
 │   │       ├── definitions/
 │   │       │   ├── cpsc-get-recall.tool.ts
 │   │       │   ├── cpsc-get-recent.tool.ts
-│   │       │   └── cpsc-search-recalls.tool.ts
+│   │       │   ├── cpsc-search-penalties.tool.ts
+│   │       │   ├── cpsc-search-recalls.tool.ts
+│   │       │   └── cpsc-search-reports.tool.ts
 │   │       ├── count-paging.ts
 │   │       ├── markdown-escape.ts
 │   │       ├── matches-upc.ts
 │   │       ├── recall-notice.ts
-│   │       └── recall-product.ts
+│   │       ├── recall-product.ts
+│   │       └── text-match.ts
 │   ├── services/
-│   │   └── cpsc-recall/
-│   │       ├── cpsc-recall-service.ts
-│   │       ├── normalize-text.ts
-│   │       ├── remedy-options.ts
+│   │   ├── cpsc-penalty/
+│   │   │   ├── cpsc-penalty-service.ts
+│   │   │   └── types.ts
+│   │   ├── cpsc-recall/
+│   │   │   ├── cpsc-listing-service.ts
+│   │   │   ├── cpsc-recall-service.ts
+│   │   │   ├── csv-parser.ts
+│   │   │   ├── normalize-text.ts
+│   │   │   ├── remedy-options.ts
+│   │   │   └── types.ts
+│   │   └── cpsc-reports/
+│   │       ├── cpsc-reports-service.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
+│   ├── fixtures/
+│   │   ├── penalties-sample.json
+│   │   ├── recalls-listing-sample.csv
+│   │   ├── reports-recall-first.csv
+│   │   ├── reports-sample.csv
+│   │   └── warnings-listing-sample.csv
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
 │   │   └── packaging-agent-docs.test.ts
 │   ├── services/
-│   │   └── cpsc-recall/
-│   │       ├── cpsc-recall-service.test.ts
-│   │       └── normalize-text.test.ts
+│   │   ├── cpsc-penalty/
+│   │   │   └── cpsc-penalty-service.test.ts
+│   │   ├── cpsc-recall/
+│   │   │   ├── cpsc-listing-service.test.ts
+│   │   │   ├── cpsc-recall-service.test.ts
+│   │   │   ├── csv-parser.test.ts
+│   │   │   └── normalize-text.test.ts
+│   │   └── cpsc-reports/
+│   │       └── cpsc-reports-service.test.ts
 │   ├── tools/
 │   │   ├── advertised-text.test.ts
 │   │   ├── count-paging.test.ts
 │   │   ├── cpsc-get-recall.tool.test.ts
 │   │   ├── cpsc-get-recent.tool.test.ts
+│   │   ├── cpsc-search-penalties.tool.test.ts
 │   │   ├── cpsc-search-recalls-filters.test.ts
 │   │   ├── cpsc-search-recalls.tool.test.ts
+│   │   ├── cpsc-search-reports.tool.test.ts
 │   │   ├── markdown-escape.test.ts
-│   │   └── markdown-rendering.test.ts
+│   │   ├── markdown-rendering.test.ts
+│   │   ├── recall-notice.test.ts
+│   │   └── text-match.test.ts
 │   └── linear-time.ts
 ├── .dockerignore
 ├── .env.example
