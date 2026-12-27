@@ -161,7 +161,7 @@ Each is independently testable against the live API or a mock response fixture.
 - `Injury` → `injury_search` (one safe word narrows the fetch)
 - `RemedyOption` → canonical `remedy_option`
 
-**Note:** Upstream `Hazard` returned zero results in live probes for common terms. `hazard_search` checks hazard descriptions, product names, and remedy instructions locally. UPC matching also runs locally.
+**Note:** Upstream `Hazard` returned zero results in live probes for common terms. `hazard_search` checks hazard descriptions, product names, remedy instructions, and recall titles locally. UPC matching also runs locally.
 
 **Original input sketch:**
 ```ts
@@ -523,7 +523,7 @@ Each method:
 | Recall | `RecallNumber` | Lookup by recall number — five digits, with a letter `a`–`d` on some 1998–2001 records (`\d{5}[a-d]?`). CPSC matches the filter as a case-insensitive substring, so the service keeps only the row whose number equals the request |
 | Product | `ProductName` | Substring match in product name |
 | Brand/Org | `Manufacturer`, `Retailer`, `Importer` | Substring matches against separate arrays; try all three if a brand appears in multiple roles |
-| Hazard | `RecallDescription` | `Hazard` param is documented but verified to return 0 results — use description search with hazard keywords instead. **Superseded:** hazard matching is now the client-side `hazard_search` input over hazard names, product names, and remedy text; `description_search` remains the narrow `RecallDescription` filter |
+| Hazard | `RecallDescription` | `Hazard` param is documented but verified to return 0 results — use description search with hazard keywords instead. **Superseded:** hazard matching is now the client-side `hazard_search` input over hazard names, product names, remedy text, and recall titles; `description_search` remains the narrow `RecallDescription` filter |
 | Date | `RecallDateStart`, `RecallDateEnd` | ISO 8601 date strings |
 | Remedy instructions | `Remedy` | `remedy` matches every word against free-text instructions. |
 | Remedy category | `RemedyOption` | `remedy_option` trims and folds case to one of Refund, Repair, Replace, New Instructions, Dispose, Label, No Remedy Available, or Inspect. The upstream substring filter narrows candidates, then the server checks an exact category in `RemedyOptions[].Option`. Blank input is unset. For unclassified records, search the instructions with `remedy`. |
@@ -538,7 +538,7 @@ Each method:
 
 2. **`Products[].Model` is usually empty**. Use `description_search` or `title_search` to find model text and open the full recall for product names, image captions, and the official CPSC notice.
 
-3. **`Hazard` filter doesn't work** — verified against the live API: `Hazard=fire` and `Hazard=Fire` both return 0 results despite being a documented parameter. Hazard-type filtering must use `RecallDescription` with hazard keywords. **Superseded:** the upstream param is still dead, but hazard filtering no longer routes through `RecallDescription` — `hazard_search` matches client-side against hazard names, product names, and remedy text.
+3. **`Hazard` filter doesn't work** — verified against the live API: `Hazard=fire` and `Hazard=Fire` both return 0 results despite being a documented parameter. Hazard-type filtering must use `RecallDescription` with hazard keywords. **Superseded:** the upstream param is still dead, but hazard filtering no longer routes through `RecallDescription` — `hazard_search` matches client-side against hazard names, product names, remedy text, and recall titles.
 
 4. **Retailers/manufacturers as narrative strings** — retailer and manufacturer fields contain prose (e.g., "In-store at Target, Macy's, and Snappy and online at Target.com from February 2025 through February 2026 for about $130"). These are not structured, but they contain useful sale date and price context.
 
