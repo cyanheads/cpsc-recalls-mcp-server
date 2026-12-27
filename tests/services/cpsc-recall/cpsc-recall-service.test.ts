@@ -15,6 +15,27 @@ import {
   initCpscRecallService,
 } from '@/services/cpsc-recall/cpsc-recall-service.js';
 
+vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/services/cpsc-recall/cpsc-listing-service.js')>();
+  const listingMock = {
+    getMissingRecallsForList: vi.fn().mockResolvedValue({ recalls: [] }),
+    lookupMissingRecall: vi.fn().mockResolvedValue(null),
+    getWarnings: vi.fn().mockResolvedValue({ warnings: [], crossLinksUnavailable: false }),
+    getWarningsForRecallCount: vi.fn().mockResolvedValue({ warnings: [], unavailable: false }),
+    lookupWarningByNumber: vi
+      .fn()
+      .mockResolvedValue({ warning: null, crossLinksUnavailable: false }),
+    shutdown: vi.fn().mockResolvedValue(undefined),
+  };
+  return {
+    ...actual,
+    getCpscListingService: vi.fn(() => listingMock),
+    initCpscListingService: vi.fn(),
+    shutdownCpscListingService: vi.fn().mockResolvedValue(undefined),
+  };
+});
+
 /**
  * The real `fetchWithTimeout` behind a spy, so a test can read the per-attempt timeout
  * the service asked for while the framework's own timeout and abort handling still run.
@@ -242,10 +263,10 @@ describe('CpscRecallService', () => {
       });
     });
 
-    it('sends one word per text filter and no floor when a filter maps upstream', async () => {
+    it('sends one normalized word per text filter and no floor when a filter maps upstream', async () => {
       expect(await upstreamQuery({ title_search: 'Graco crib', hazard_search: 'fire' })).toEqual({
         format: 'json',
-        RecallTitle: 'Graco',
+        RecallTitle: 'gr[aàáâãäå][cç][oòóôõöø]',
       });
     });
 
@@ -724,7 +745,9 @@ describe('CpscRecallService', () => {
           data: {
             reason: 'not_found',
             recovery: {
-              hint: expect.stringMatching(/^Verify the recall number: 5 digits, e\.g\. "25043"/),
+              hint: expect.stringMatching(
+                /^Verify the recall or warning number: 5 digits, e\.g\. "25043"/,
+              ),
             },
           },
         },

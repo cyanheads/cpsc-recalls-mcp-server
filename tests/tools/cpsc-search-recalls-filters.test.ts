@@ -5,8 +5,23 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cpscSearchRecalls } from '@/mcp-server/tools/definitions/cpsc-search-recalls.tool.js';
+import {
+  getCpscListingService,
+  type ListingRecall,
+  type SafetyWarning,
+} from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { initCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
 import type { RawRecall } from '@/services/cpsc-recall/types.js';
+
+vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async () => {
+  const actual = await vi.importActual<
+    typeof import('@/services/cpsc-recall/cpsc-listing-service.js')
+  >('@/services/cpsc-recall/cpsc-listing-service.js');
+  return {
+    ...actual,
+    getCpscListingService: vi.fn(),
+  };
+});
 
 function recall(recallNumber: string, fields: Partial<RawRecall> = {}): RawRecall {
   return {
@@ -38,12 +53,29 @@ function recall(recallNumber: string, fields: Partial<RawRecall> = {}): RawRecal
 
 describe('classified remedy, barcode, and incident searches', () => {
   const fetchCpsc = vi.fn<typeof fetch>();
+  const mockGetMissingRecallsForList = vi.fn();
+  const mockGetWarningsForRecallCount = vi.fn();
+  const mockGetWarnings = vi.fn();
   const markdown = new MarkdownIt('commonmark');
 
   beforeEach(() => {
     fetchCpsc.mockReset();
     vi.stubGlobal('fetch', fetchCpsc);
     initCpscRecallService();
+    mockGetMissingRecallsForList.mockReset().mockResolvedValue({ recalls: [] });
+    mockGetWarningsForRecallCount.mockReset().mockResolvedValue({
+      warnings: [],
+      unavailable: false,
+    });
+    mockGetWarnings.mockReset().mockResolvedValue({
+      warnings: [],
+      crossLinksUnavailable: false,
+    });
+    vi.mocked(getCpscListingService).mockReturnValue({
+      getMissingRecallsForList: mockGetMissingRecallsForList,
+      getWarningsForRecallCount: mockGetWarningsForRecallCount,
+      getWarnings: mockGetWarnings,
+    } as never);
   });
 
   afterEach(() => vi.unstubAllGlobals());
@@ -98,7 +130,7 @@ describe('classified remedy, barcode, and incident searches', () => {
       total_found: 1,
       recalls: [{ recall_number: '27043' }],
     });
-    expect(query().get('Remedy')).toBe('refund');
+    expect(query().get('Remedy')).toBe('r[eèéêë]f[uùúûü][nñ][dđ]');
     expect(query().has('RemedyOption')).toBe(false);
   });
 
@@ -364,7 +396,7 @@ describe('classified remedy, barcode, and incident searches', () => {
       recall('25000', { Title: 'Death of infant', Injuries: [] }),
     ];
     const result = await search({ injury_search: 'death infant' }, ...shared);
-    expect(query().get('Injury')).toBe('infant');
+    expect(query().get('Injury')).toBe('[iìíîïıİ][nñ]f[aàáâãäå][nñ]t');
     expect(result.structuredContent).toMatchObject({
       total_found: 1,
       effectiveQuery: 'injury_search="death infant"',
@@ -404,7 +436,7 @@ describe('classified remedy, barcode, and incident searches', () => {
         RemedyOptions: [{ Option: 'Refund' }],
       }),
     );
-    expect(query().get('Injury')).toBe('death');
+    expect(query().get('Injury')).toBe('[dđ][eèéêë][aàáâãäå]th');
     expect(result.structuredContent).toMatchObject({
       total_found: 1,
       recalls: [],
@@ -423,5 +455,754 @@ describe('classified remedy, barcode, and incident searches', () => {
     expect(result.html).toContain('incident narrative');
     const broad = await search({ date_start: '2026-10-01' }, recall('25000'));
     expect(broad.structuredContent).toMatchObject({ recalls: [{ injuries: '' }] });
+  });
+
+  describe('blank form-client inputs and padded UPCs (#51)', () => {
+    it('treats blank upc alongside another filter as unset with no UPC notice', async () => {
+      const crib = recall('27100', {
+        Products: [
+          {
+            Name: 'Baby Crib',
+            Description: '',
+            Model: '',
+            Type: '',
+            CategoryID: '',
+            NumberOfUnits: '100',
+          },
+        ],
+      });
+      const result = await search({ product_name: 'crib', upc: '' }, crib);
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery: 'product_name="crib"',
+        recalls: [{ recall_number: '27100' }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(result.html).not.toContain('confirm the UPC');
+    });
+
+    it('rejects blank upc alone with missing_criteria before any upstream fetch', async () => {
+      const result = await search({ upc: '' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'missing_criteria' } },
+      });
+      expect(fetchCpsc).not.toHaveBeenCalled();
+    });
+
+    it.each([{ upc: '   ' }, { product_name: 'crib', upc: '   ' }])(
+      'rejects whitespace-only upc %j with -32602 invalid_arguments',
+      async (args) => {
+        const result = await search(args);
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: -32602, data: { reason: 'invalid_arguments' } },
+        });
+        expect(fetchCpsc).not.toHaveBeenCalled();
+      },
+    );
+
+    it('trims surrounding spaces on a valid padded upc and matches', async () => {
+      const result = await search(
+        { upc: ' 036227 ' },
+        recall('26536', { ProductUPCs: [{ UPC: '812355036227' }] }),
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery: 'upc="036227"',
+        recalls: [{ recall_number: '26536' }],
+      });
+    });
+
+    it('applies default limit and offset when passed blank strings', async () => {
+      const rows = Array.from({ length: 25 }, (_, i) =>
+        recall(String(27200 + i), {
+          Products: [
+            {
+              Name: 'Baby Crib',
+              Description: '',
+              Model: '',
+              Type: '',
+              CategoryID: '',
+              NumberOfUnits: '10',
+            },
+          ],
+        }),
+      );
+      const result = await search({ product_name: 'crib', limit: '', offset: '' }, ...rows);
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        total_found: 25,
+        offset: 0,
+        has_more: true,
+        truncated: true,
+      });
+      expect((result.structuredContent as { recalls: unknown[] }).recalls).toHaveLength(20);
+    });
+
+    it.each(['', ' '])(
+      'treats blank or whitespace remedy_option %j alongside another filter as unset',
+      async (remedy_option) => {
+        const crib = recall('27101', {
+          Products: [
+            {
+              Name: 'Baby Crib',
+              Description: '',
+              Model: '',
+              Type: '',
+              CategoryID: '',
+              NumberOfUnits: '10',
+            },
+          ],
+        });
+        const result = await search({ product_name: 'crib', remedy_option }, crib);
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          total_found: 1,
+          effectiveQuery: 'product_name="crib"',
+          recalls: [{ recall_number: '27101' }],
+        });
+      },
+    );
+  });
+
+  describe('descriptions, countries, coordinated notices, and manufacturer_country (#52)', () => {
+    it('always returns manufacturer_countries and coordinated_recalls on both surfaces and omits description by default', async () => {
+      const result = await search(
+        { date_start: '2026-01-01' },
+        recall('27050', {
+          Description: 'Model A-100 sold nationwide.',
+          ManufacturerCountries: [
+            { Country: 'China (Mini Lunn, Beau Kid)' },
+            { Country: 'Vietnam *Special*' },
+            { Country: '' },
+          ],
+          Inconjunctions: [
+            { URL: 'https://recalls-rappels.canada.ca/en/alert-recall/item_1' },
+            { URL: 'https://example.org/foreign notice' },
+            { URL: '' },
+          ],
+        }),
+      );
+
+      const row = (result.structuredContent as { recalls: Array<Record<string, unknown>> })
+        .recalls[0]!;
+      expect(row).toMatchObject({
+        recall_number: '27050',
+        manufacturer_countries: ['China (Mini Lunn, Beau Kid)', 'Vietnam *Special*'],
+        coordinated_recalls: [
+          'https://recalls-rappels.canada.ca/en/alert-recall/item_1',
+          'https://example.org/foreign notice',
+        ],
+      });
+      expect('description' in row).toBe(false);
+      expect(result.text).toContain(
+        '**Country of manufacture:** China (Mini Lunn, Beau Kid); Vietnam \\*Special\\*',
+      );
+      expect(result.text).toContain(
+        '**Coordinated recalls:** [https://recalls-rappels.canada.ca/en/alert-recall/item_1](<https://recalls-rappels.canada.ca/en/alert-recall/item_1>); [https://example.org/foreign notice](<https://example.org/foreign notice>)',
+      );
+      expect(result.html).toContain('China (Mini Lunn, Beau Kid); Vietnam *Special*');
+      expect(result.html).toContain(
+        'href="https://recalls-rappels.canada.ca/en/alert-recall/item_1"',
+      );
+      expect(result.html).toContain('href="https://example.org/foreign%20notice"');
+      expect(result.text).not.toContain('**Description:**');
+    });
+
+    it('includes description on every row when requested, preserving null and closing blockquotes cleanly', async () => {
+      const result = await search(
+        { date_start: '2026-01-01', include: ['description', 'description'] },
+        recall('27051', {
+          Description: 'Line 1 with *stars*\n- Bullet item',
+          Images: [{ URL: 'https://example.com/p.jpg', Caption: 'Photo' }],
+        }),
+        recall('04084', { Description: null }),
+      );
+
+      const sc = result.structuredContent as {
+        effectiveQuery: string;
+        recalls: Array<Record<string, unknown>>;
+      };
+      expect(sc.effectiveQuery).toBe('date_start=2026-01-01');
+      expect(sc.recalls).toMatchObject([
+        { recall_number: '27051', description: 'Line 1 with *stars*\n- Bullet item' },
+        { recall_number: '04084', description: null },
+      ]);
+      expect('description' in sc.recalls[1]!).toBe(true);
+      expect(result.text).toContain(
+        '**Description:**\n> Line 1 with \\*stars\\*\n> \\- Bullet item\n\n**Images (1):**',
+      );
+      expect(result.text).toContain('**Description:** _Not provided by CPSC._');
+      // Verify CommonMark parses Images OUTSIDE the description blockquote (no lazy continuation).
+      const blockquotes = [...result.html.matchAll(/<blockquote>([\s\S]*?)<\/blockquote>/g)].map(
+        (m) => m[1]!,
+      );
+      expect(blockquotes.some((b) => b.includes('Line 1 with *stars*'))).toBe(true);
+      expect(blockquotes.every((b) => !b.includes('Images'))).toBe(true);
+    });
+
+    it('treats include as non-criterion, keeps it out of effectiveQuery, and accepts [], "", single string, and case-folded entries', async () => {
+      const alone = await runToolContract(cpscSearchRecalls, { include: ['description'] } as never);
+      expect(alone.isError).toBe(true);
+      expect(alone.structuredContent).toMatchObject({
+        error: { data: { reason: 'missing_criteria' } },
+      });
+      expect(fetchCpsc).not.toHaveBeenCalled();
+
+      const invalid = await runToolContract(cpscSearchRecalls, {
+        date_start: '2026-01-01',
+        include: ['unknown'],
+      } as never);
+      expect(invalid.isError).toBe(true);
+      expect(invalid.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(fetchCpsc).not.toHaveBeenCalled();
+
+      const emptyArr = await search(
+        { date_start: '2026-01-01', include: [] },
+        recall('27052', { Description: 'Secret detail' }),
+      );
+      expect(
+        'description' in
+          (emptyArr.structuredContent as { recalls: Record<string, unknown>[] }).recalls[0]!,
+      ).toBe(false);
+      expect(emptyArr.structuredContent).not.toHaveProperty('counts');
+
+      const blankInclude = await search(
+        { date_start: '2026-01-01', include: '' },
+        recall('27052', { Description: 'Secret detail' }),
+      );
+      expect(
+        'description' in
+          (blankInclude.structuredContent as { recalls: Record<string, unknown>[] }).recalls[0]!,
+      ).toBe(false);
+
+      const singleString = await search(
+        { date_start: '2026-01-01', include: 'description' },
+        recall('27052', { Description: 'Single string detail' }),
+      );
+      expect(singleString.structuredContent).toMatchObject({
+        effectiveQuery: 'date_start=2026-01-01',
+        recalls: [{ recall_number: '27052', description: 'Single string detail' }],
+      });
+
+      const caseFolded = await search(
+        { date_start: '2026-01-01', include: ['DESCRIPTION'] },
+        recall('27052', { Description: 'Included detail' }),
+      );
+      expect(caseFolded.structuredContent).toMatchObject({
+        effectiveQuery: 'date_start=2026-01-01',
+        recalls: [{ recall_number: '27052', description: 'Included detail' }],
+      });
+    });
+
+    it('filters by manufacturer_country locally with US aliases and whole-word per-entry matching', async () => {
+      const dataset = [
+        recall('30001', { ManufacturerCountries: [{ Country: 'United States' }] }),
+        recall('30002', { ManufacturerCountries: [{ Country: 'U.S.' }] }),
+        recall('30003', { ManufacturerCountries: [{ Country: 'USA' }] }),
+        recall('30004', { ManufacturerCountries: [{ Country: 'United State' }] }),
+        recall('30005', { ManufacturerCountries: [{ Country: 'United Stateso' }] }),
+        recall('30006', {
+          ManufacturerCountries: [{ Country: 'United States (crossbows), China (sensors)' }],
+        }),
+        recall('30013', {
+          ManufacturerCountries: [{ Country: 'The United States and Taiwan.' }],
+        }),
+        recall('30007', { ManufacturerCountries: [{ Country: 'Austria' }] }),
+        recall('30008', { ManufacturerCountries: [{ Country: 'Australia' }] }),
+        recall('30014', { ManufacturerCountries: [{ Country: 'Cyprus' }] }),
+        recall('30015', { ManufacturerCountries: [{ Country: 'Belarus' }] }),
+        recall('30009', {
+          ManufacturerCountries: [{ Country: 'United Kingdom' }, { Country: 'Federated States' }],
+        }),
+        recall('30010', { ManufacturerCountries: [{ Country: 'Vietnam (MMA008)' }] }),
+        recall('30011', { ManufacturerCountries: [{ Country: 'South Korea' }] }),
+        recall('30012', { ManufacturerCountries: [{ Country: 'Korea' }] }),
+      ];
+
+      for (const alias of [
+        'US',
+        'U.S',
+        'U.S.',
+        'U.S.A',
+        'U.S.A.',
+        'USA',
+        'United States',
+        'United State',
+        'United Stateso',
+      ]) {
+        const result = await search({ manufacturer_country: alias }, ...dataset);
+        expect(Object.fromEntries(query())).toEqual({
+          format: 'json',
+          RecallDateStart: '1970-01-01',
+        });
+        expect(
+          (result.structuredContent as { recalls: Array<{ recall_number: string }> }).recalls.map(
+            (r) => r.recall_number,
+          ),
+          alias,
+        ).toEqual(['30001', '30002', '30003', '30004', '30005', '30006', '30013']);
+        expect(result.structuredContent).toMatchObject({
+          effectiveQuery: `manufacturer_country=${JSON.stringify(alias)}`,
+        });
+      }
+
+      const vietnam = await search({ manufacturer_country: 'Vietnam' }, ...dataset);
+      expect(
+        (vietnam.structuredContent as { recalls: Array<{ recall_number: string }> }).recalls.map(
+          (r) => r.recall_number,
+        ),
+      ).toEqual(['30010']);
+
+      const korea = await search({ manufacturer_country: 'Korea' }, ...dataset);
+      expect(
+        (korea.structuredContent as { recalls: Array<{ recall_number: string }> }).recalls.map(
+          (r) => r.recall_number,
+        ),
+      ).toEqual(['30011', '30012']);
+
+      const southKorea = await search({ manufacturer_country: 'South Korea' }, ...dataset);
+      expect(
+        (southKorea.structuredContent as { recalls: Array<{ recall_number: string }> }).recalls.map(
+          (r) => r.recall_number,
+        ),
+      ).toEqual(['30011']);
+    });
+
+    it('handles blank, punctuation-only, and zero-match manufacturer_country cases', async () => {
+      const blank = await runToolContract(cpscSearchRecalls, {
+        manufacturer_country: '   ',
+      } as never);
+      expect(blank.structuredContent).toMatchObject({
+        error: { data: { reason: 'missing_criteria' } },
+      });
+      const blankText = (blank.content ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(blankText).toContain('manufacturer_country');
+      expect(fetchCpsc).not.toHaveBeenCalled();
+
+      const punct = await runToolContract(cpscSearchRecalls, {
+        manufacturer_country: '...',
+      } as never);
+      expect(punct.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(fetchCpsc).not.toHaveBeenCalled();
+
+      const zero = await search(
+        { manufacturer_country: 'Norway', date_start: '2020-01-01' },
+        recall('30020', { ManufacturerCountries: [{ Country: 'China' }] }),
+      );
+      expect(zero.structuredContent).toMatchObject({
+        total_found: 0,
+        notice: expect.stringContaining('before 2002'),
+      });
+      expect((zero.structuredContent as { notice: string }).notice).toContain(
+        'Widen or drop the date bounds.',
+      );
+      expect(zero.html).toContain('before 2002');
+
+      const combinedZero = await search(
+        { manufacturer_country: 'Vietnam', hazard_search: 'asbestos' },
+        recall('30021', { ManufacturerCountries: [{ Country: 'Vietnam' }] }),
+      );
+      expect(combinedZero.structuredContent).toMatchObject({
+        total_found: 0,
+        notice: expect.stringContaining('1 recall matched before hazard_search'),
+      });
+      expect((combinedZero.structuredContent as { notice: string }).notice).toContain(
+        'before 2002',
+      );
+    });
+  });
+
+  describe('pre-paging counts (#53)', () => {
+    const sample = [
+      recall('20001', {
+        RecallDate: '2026-05-01T00:00:00',
+        RemedyOptions: [{ Option: 'Refund' }, { Option: 'Replace' }],
+        ManufacturerCountries: [{ Country: 'China (batteries)' }, { Country: 'China' }],
+      }),
+      recall('20002', {
+        RecallDate: '2025-02-01T00:00:00',
+        RemedyOptions: [{ Option: 'Refund' }, { Option: 'R' }],
+        ManufacturerCountries: [{ Country: 'U.S.' }, { Country: 'Vietnam (MMA008)' }],
+      }),
+      recall('20003', {
+        RecallDate: '2025-08-01T00:00:00',
+        RemedyOptions: [{ Option: 'R' }],
+        ManufacturerCountries: [{ Country: 'United Stateso' }],
+      }),
+      recall('20004', {
+        RecallDate: '2024-03-01T00:00:00',
+        RemedyOptions: [{ Option: 'Consumers should stop using immediately.' }],
+        ManufacturerCountries: [{ Country: 'Unknown' }],
+      }),
+      recall('20005', {
+        RecallDate: '2024-09-01T00:00:00',
+        RemedyOptions: [],
+        ManufacturerCountries: [],
+      }),
+      recall('20006', {
+        RecallDate: '2024-11-01T00:00:00',
+        RemedyOptions: [{ Option: 'Repair' }],
+        ManufacturerCountries: [{ Country: 'Korea' }, { Country: 'South Korea' }],
+      }),
+      recall('20007', {
+        RecallDate: '2023-01-01T00:00:00',
+        RemedyOptions: [{ Option: 'Repair' }],
+        ManufacturerCountries: [{ Country: 'United States (crossbows), China (sensors)' }],
+      }),
+    ];
+
+    const expectedCounts = {
+      by_year: [
+        { year: '2023', recalls: 1 },
+        { year: '2024', recalls: 3 },
+        { year: '2025', recalls: 2 },
+        { year: '2026', recalls: 1 },
+      ],
+      by_remedy_option: [
+        { option: 'unspecified', recalls: 3 },
+        { option: 'Refund', recalls: 2 },
+        { option: 'Repair', recalls: 2 },
+        { option: 'Replace', recalls: 1 },
+      ],
+      by_country: [
+        { country: 'United States', recalls: 2 },
+        { country: 'China', recalls: 1 },
+        { country: 'Korea', recalls: 1 },
+        { country: 'South Korea', recalls: 1 },
+        { country: 'United States, China', recalls: 1 },
+        { country: 'Unknown', recalls: 1 },
+        { country: 'unspecified', recalls: 1 },
+        { country: 'Vietnam', recalls: 1 },
+      ],
+    };
+
+    it('computes invariant pre-paging counts across limit and offset boundaries on both surfaces', async () => {
+      for (const paging of [
+        { limit: 1, offset: 0 },
+        { limit: 2, offset: 2 },
+        { limit: 5, offset: 99 },
+      ]) {
+        const result = await search(
+          { date_start: '2020-01-01', include: ['counts', 'counts'], ...paging },
+          ...sample,
+        );
+        expect(result.structuredContent).toMatchObject({
+          total_found: 7,
+          effectiveQuery: 'date_start=2020-01-01',
+          counts: expectedCounts,
+        });
+        expect(result.text).toContain('## Counts (all matching recalls)');
+        expect(result.text).toContain('**By year:** 2023: 1, 2024: 3, 2025: 2, 2026: 1');
+        expect(result.text).toContain(
+          '**By remedy option:** unspecified: 3, Refund: 2, Repair: 2, Replace: 1',
+        );
+        expect(result.text).toContain(
+          'United States, China: 1; Unknown: 1; unspecified: 1; Vietnam: 1',
+        );
+        expect(result.text).toContain('can exceed total_found');
+        expect(result.html).toContain('Counts (all matching recalls)');
+      }
+    });
+
+    it('returns empty count arrays on zero matches and omits counts when not requested', async () => {
+      const zero = await search({ date_start: '2099-01-01', include: ['counts'] });
+      expect(zero.structuredContent).toMatchObject({
+        total_found: 0,
+        counts: { by_year: [], by_remedy_option: [], by_country: [] },
+      });
+      expect(zero.text).toContain('**By year:** None');
+
+      const withoutCounts = await search({ date_start: '2020-01-01' }, ...sample);
+      expect('counts' in (withoutCounts.structuredContent as Record<string, unknown>)).toBe(false);
+      expect(withoutCounts.text).not.toContain('## Counts');
+    });
+
+    it('merges The Netherlands with Netherlands and strips trailing periods in counts.by_country', async () => {
+      const result = await search(
+        { date_start: '2020-01-01', include: ['counts'] },
+        recall('41001', { ManufacturerCountries: [{ Country: 'Netherlands' }] }),
+        recall('41002', { ManufacturerCountries: [{ Country: 'The Netherlands' }] }),
+        recall('41003', { ManufacturerCountries: [{ Country: 'The United States and Taiwan.' }] }),
+      );
+      expect(result.structuredContent).toMatchObject({
+        counts: {
+          by_country: [
+            { country: 'Netherlands', recalls: 2 },
+            { country: 'United States and Taiwan', recalls: 1 },
+          ],
+        },
+      });
+    });
+
+    it('aggregates all matching recalls before clamping a page at the 500-recall ceiling', async () => {
+      const rows = Array.from({ length: 501 }, (_, i) =>
+        recall(String(40000 + i), {
+          RecallDate: i === 0 ? '2025-06-01T00:00:00' : '2026-06-01T00:00:00',
+          RemedyOptions: [{ Option: 'Refund' }],
+          ManufacturerCountries: [{ Country: 'China *Special*' }],
+        }),
+      );
+      const result = await search(
+        { date_start: '2025-01-01', limit: 501, include: ['counts'] },
+        ...rows,
+      );
+      expect(result.structuredContent).toMatchObject({
+        total_found: 501,
+        has_more: true,
+        notice: expect.stringContaining('offset 500'),
+        counts: {
+          by_year: [
+            { year: '2025', recalls: 1 },
+            { year: '2026', recalls: 500 },
+          ],
+          by_remedy_option: [{ option: 'Refund', recalls: 501 }],
+          by_country: [{ country: 'China *Special*', recalls: 501 }],
+        },
+      });
+      expect((result.structuredContent as { recalls: unknown[] }).recalls).toHaveLength(500);
+      expect(result.text).toContain('**By country:** China \\*Special\\*: 501');
+      expect(result.html).toContain('China *Special*: 501');
+    });
+
+    it('rejects include: ["counts"] alone with missing_criteria', async () => {
+      const alone = await runToolContract(cpscSearchRecalls, { include: ['counts'] } as never);
+      expect(alone.isError).toBe(true);
+      expect(alone.structuredContent).toMatchObject({
+        error: { data: { reason: 'missing_criteria' } },
+      });
+      expect(fetchCpsc).not.toHaveBeenCalled();
+    });
+
+    it('combines #48, #50, #51, #52, and #53 in a single search', async () => {
+      const hit = recall('27138', {
+        RecallDate: '2026-12-17T00:00:00',
+        Title: 'Tylö Recalls Timers Due to Battery Ingestion',
+        Description: 'Model *A-1* sold at Kohl’s®.',
+        Hazards: [
+          {
+            Name: 'Button batteries pose an ingestion hazard.',
+            HazardType: '',
+            HazardTypeID: '',
+          },
+        ],
+        Retailers: [{ Name: "Kohl's®", CompanyID: '' }],
+        RemedyOptions: [{ Option: 'Refund' }],
+        ManufacturerCountries: [{ Country: 'U.S.' }],
+        Inconjunctions: [{ URL: 'https://recalls-rappels.canada.ca/en/alert-recall/27138' }],
+      });
+      const wrongCountry = recall('27139', {
+        RecallDate: '2026-12-17T00:00:00',
+        Title: 'Tylö Recalls Timers Due to Battery Ingestion',
+        Retailers: [{ Name: 'Kohls', CompanyID: '' }],
+        ManufacturerCountries: [{ Country: 'Austria' }],
+      });
+
+      const result = await search(
+        {
+          retailer: 'Kohls',
+          title_search: 'Tylo',
+          hazard_search: 'battery ingestion',
+          manufacturer_country: 'US',
+          upc: '',
+          limit: '',
+          offset: '',
+          include: ['DESCRIPTION', ' counts '],
+        },
+        hit,
+        wrongCountry,
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        offset: 0,
+        effectiveQuery:
+          'retailer="Kohls" AND title_search="Tylo" AND hazard_search="battery ingestion" AND manufacturer_country="US"',
+        recalls: [
+          {
+            recall_number: '27138',
+            description: 'Model *A-1* sold at Kohl’s®.',
+            manufacturer_countries: ['U.S.'],
+            coordinated_recalls: ['https://recalls-rappels.canada.ca/en/alert-recall/27138'],
+          },
+        ],
+        counts: {
+          by_year: [{ year: '2026', recalls: 1 }],
+          by_remedy_option: [{ option: 'Refund', recalls: 1 }],
+          by_country: [{ country: 'United States', recalls: 1 }],
+        },
+      });
+      expect(result.html).toContain('Model *A-1* sold at Kohl’s®.');
+      expect(result.html).toContain('United States: 1');
+      expect(result.html).toContain(
+        'href="https://recalls-rappels.canada.ca/en/alert-recall/27138"',
+      );
+    });
+  });
+
+  describe('warning and listing recall filter matrix (#46 / #49)', () => {
+    const sampleWarning = (overrides?: Partial<SafetyWarning>): SafetyWarning => ({
+      warningNumber: '27155',
+      warningDate: '2026-08-10',
+      title: 'CPSC Warns Consumers to Stop Using Tylö Youth ATVs Due to Tip-Over Risk',
+      description: 'Sold at Kohl’s® online. Model *B-2*. UPC 810002862779.',
+      hazards: ['Crash and ejection hazards.'],
+      consumerAction: 'Stop using immediately and discard.',
+      injuries: 'Two injuries reported.',
+      products: [
+        {
+          Name: 'Tylö Youth ATV',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: 'About 500',
+        },
+      ],
+      manufacturers: ['Acme Youth Motors (Custom Manufacturer)'],
+      importers: [],
+      retailers: ["Kohl's®", 'Marketplace Seller Co. (Custom Seller)'],
+      distributors: [],
+      manufacturerCountries: ['U.S.'],
+      cpscUrlCorrected:
+        'https://www.cpsc.gov/Warnings/2026/CPSC-Warns-Consumers-to-Stop-Using-Tylo-Youth-ATVs-Due-to-Tip-Over-Risk',
+      ...overrides,
+    });
+
+    it('applies #48 4-field hazard_search, #50 normalization, #52 country/description, #53 counts, UPC, and Custom Field orgs on warnings', async () => {
+      const hit = sampleWarning();
+      const wrongCountry = sampleWarning({
+        warningNumber: '27156',
+        manufacturerCountries: ['Austria'],
+      });
+      const earlierYear = sampleWarning({
+        warningNumber: '25001',
+        warningDate: '2025-02-01',
+        manufacturerCountries: ['China (frame)'],
+      });
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [hit, wrongCountry, earlierYear],
+        listingDate: '2026-12-26',
+        crossLinksUnavailable: false,
+      });
+
+      const result = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        retailer: 'Kohls Marketplace Seller',
+        manufacturer: 'Acme Youth Motors',
+        hazard_search: 'tip-over discard',
+        manufacturer_country: 'US',
+        upc: '02862779',
+        date_start: '2026-01-01',
+        include: ['description', 'counts'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        listing_date: '2026-12-26',
+        effectiveQuery:
+          'notice_type="warning" AND manufacturer="Acme Youth Motors" AND retailer="Kohls Marketplace Seller" AND hazard_search="tip-over discard" AND manufacturer_country="US" AND upc="02862779" AND date_start=2026-01-01',
+        recalls: [
+          {
+            notice_type: 'warning',
+            warning_number: '27155',
+            description: 'Sold at Kohl’s® online. Model *B-2*. UPC 810002862779.',
+          },
+        ],
+        counts: {
+          by_year: [{ year: '2026', recalls: 1 }],
+          by_remedy_option: [{ option: 'unspecified', recalls: 1 }],
+          by_country: [{ country: 'United States', recalls: 1 }],
+        },
+        notice: expect.stringContaining('Open the full stop-use warning to confirm the UPC'),
+      });
+      const text = (result.content ?? [])
+        .map((block) => ('text' in block ? block.text : ''))
+        .join('\n');
+      expect(markdown.render(text)).toContain('Model *B-2*');
+      expect(text).toContain('**By remedy option:** unspecified: 1');
+      expect(text).toContain('stop-use warnings do not carry remedy_option classifications.');
+      expect(text).not.toContain('Multi-remedy');
+    });
+
+    it('applies identical filters to warnings_found on recall searches and to listing-sourced recalls', async () => {
+      const listingHit: ListingRecall = {
+        recallNumber: '26439',
+        recallDate: '2026-06-15',
+        title: 'Lil Pick Up Youth ATVs Recalled Due to Tip-Over',
+        description: 'Barcode 810002862779 on box.',
+        hazards: ['Crash hazard.'],
+        remedyOptions: ['Refund'],
+        remedySummary: 'Stop using and contact seller for refund.',
+        injuries: 'One death reported.',
+        products: [
+          {
+            Name: 'Lil Pick Up Youth ATV',
+            Description: '',
+            Model: '',
+            Type: '',
+            CategoryID: '',
+            NumberOfUnits: '4,900',
+          },
+        ],
+        manufacturers: ['Lil Pick Up'],
+        importers: [],
+        retailers: ['Online Retailer'],
+        distributors: [],
+        manufacturerCountries: ['China'],
+        cpscUrlCorrected:
+          'https://www.cpsc.gov/Recalls/2026/Lil-Pick-Up-Youth-ATVs-Recalled-Due-to-Tip-Over',
+        sourceNote: 'Sourced from CPSC recall listing CSV.',
+      };
+      mockGetMissingRecallsForList.mockResolvedValueOnce({ recalls: [listingHit] });
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [
+          sampleWarning({
+            warningNumber: '27155',
+            warningDate: '2026-08-10',
+            title: 'Youth ATV Warning',
+            manufacturerCountries: ['China'],
+          }),
+          sampleWarning({
+            warningNumber: '27156',
+            warningDate: '2025-08-10',
+            title: 'Older Youth ATV Warning',
+            manufacturerCountries: ['China'],
+          }),
+        ],
+        unavailable: false,
+      });
+
+      const result = await search({
+        title_search: 'Youth ATV',
+        date_start: '2026-01-01',
+        manufacturer_country: 'China',
+        upc: '810002862779',
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        warnings_found: 1,
+        recalls: [{ recall_number: '26439', notice_type: 'recall' }],
+        notice: expect.stringContaining('1 CPSC stop-use warning also matched'),
+      });
+    });
   });
 });

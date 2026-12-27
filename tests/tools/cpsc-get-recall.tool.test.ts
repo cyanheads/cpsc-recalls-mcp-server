@@ -57,6 +57,7 @@ const noneFound = { recall: null, otherNumbers: [] };
 
 /** A full result matching the output schema, for exercising format() directly. */
 const makeFormatResult = (overrides?: Record<string, unknown>) => ({
+  notice_type: 'recall' as const,
   recall_number: '25043',
   recall_date: '2025-03-15',
   last_updated: '2025-03-20',
@@ -89,13 +90,82 @@ vi.mock('@/services/cpsc-recall/cpsc-recall-service.js', () => ({
   initCpscRecallService: vi.fn(),
 }));
 
+vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/cpsc-recall/cpsc-listing-service.js')>()),
+  getCpscListingService: vi.fn(),
+}));
+
 const { countNormalization } = vi.hoisted(() => ({ countNormalization: vi.fn() }));
 vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
   createCounter: () => ({ add: countNormalization }),
 }));
 
+import {
+  getCpscListingService,
+  type ListingRecall,
+  type SafetyWarning,
+} from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
+
+const makeListingRecall = (overrides?: Partial<ListingRecall>): ListingRecall => ({
+  recallNumber: '26282',
+  recallDate: '2026-02-19',
+  title: 'Weber Recalls Over 3.2 Million Metal Wire Bristle Grill Brushes Due to Ingestion Hazard',
+  description: 'This recall involves Weber metal wire bristle grill brushes.',
+  hazards: ['Small metal wire bristles can detach and pose an ingestion hazard.'],
+  remedyOptions: ['Refund', 'Replace'],
+  remedySummary: 'Consumers should stop using the brushes immediately and contact Weber.',
+  injuries: 'At least 38 reports of bristles detaching, including four ingestion injuries.',
+  products: [
+    {
+      Name: 'Weber Metal Wire Bristle Grill Brushes',
+      Description: '',
+      Model: '',
+      Type: '',
+      CategoryID: '',
+      NumberOfUnits: 'About 3.2 million',
+    },
+  ],
+  manufacturers: [],
+  importers: ['Weber-Stephen Products LLC'],
+  retailers: ['Lowe’s, Home Depot, Ace Hardware and online at weber.com'],
+  distributors: [],
+  manufacturerCountries: ['China'],
+  cpscUrlCorrected:
+    'https://www.cpsc.gov/Recalls/2026/Weber-Recalls-Over-3-2-Million-Metal-Wire-Bristle-Grill-Brushes-Due-to-Ingestion-Hazard',
+  sourceNote:
+    'Sourced from CPSC recall listing (updated 2026-12-20); absent from the primary CPSC recall feed. Use cpsc_url_corrected or look up the recall number on cpsc.gov to verify.',
+  ...overrides,
+});
+
+const makeWarning = (overrides?: Partial<SafetyWarning>): SafetyWarning => ({
+  warningNumber: '27155',
+  warningDate: '2026-12-10',
+  title: 'CPSC Warns Consumers to Immediately Stop Using OurFunToys Youth ATVs Due to Crash Hazard',
+  description: 'Youth ATVs sold online fail mandatory ATV safety standards.',
+  hazards: ['Crash and injury hazard'],
+  consumerAction: 'Immediately stop using the youth ATVs and dispose of them.',
+  injuries: 'None reported',
+  products: [
+    {
+      Name: 'OurFunToys Youth ATVs',
+      Description: '',
+      Model: '',
+      Type: '',
+      CategoryID: '',
+      NumberOfUnits: 'About 200',
+    },
+  ],
+  manufacturers: ['OurFunToys'],
+  importers: [],
+  retailers: ['Amazon.com'],
+  distributors: [],
+  manufacturerCountries: ['China'],
+  cpscUrlCorrected:
+    'https://www.cpsc.gov/Warnings/2027/CPSC-Warns-Consumers-to-Immediately-Stop-Using-OurFunToys-Youth-ATVs-Due-to-Crash-Hazard',
+  ...overrides,
+});
 
 /** The tool's declared error contract types the `ctx` its handler receives. */
 type GetRecallContext = HandlerContext<ReasonOf<typeof cpscGetRecall.errors>>;
@@ -115,11 +185,22 @@ const wireText = (result: { content?: ReadonlyArray<{ type: string; text?: strin
 describe('cpsc_get_recall', () => {
   let ctx: GetRecallContext;
   const mockGetByNumber = vi.fn();
+  const mockLookupMissingRecall = vi.fn();
+  const mockLookupWarningByNumber = vi.fn();
 
   beforeEach(() => {
     ctx = createMockContext({ errors: cpscGetRecall.errors });
     vi.mocked(getCpscRecallService).mockReturnValue({ getByNumber: mockGetByNumber } as never);
+    vi.mocked(getCpscListingService).mockReturnValue({
+      lookupMissingRecall: mockLookupMissingRecall,
+      lookupWarningByNumber: mockLookupWarningByNumber,
+    } as never);
     mockGetByNumber.mockReset();
+    mockLookupMissingRecall.mockReset().mockResolvedValue(null);
+    mockLookupWarningByNumber.mockReset().mockResolvedValue({
+      warning: null,
+      crossLinksUnavailable: false,
+    });
     countNormalization.mockClear();
   });
 
@@ -644,8 +725,8 @@ describe('cpsc_get_recall', () => {
       const log = vi.spyOn(ctx.log, 'info');
       mockGetByNumber.mockResolvedValue(found({ RecallNumber: '99003a' }));
 
-      await cpscGetRecall.handler({ recall_number: ' 99-003A ' }, ctx);
-      await cpscGetRecall.handler({ recall_number: '99003a' }, ctx);
+      await cpscGetRecall.handler(cpscGetRecall.input.parse({ recall_number: ' 99-003A ' }), ctx);
+      await cpscGetRecall.handler(cpscGetRecall.input.parse({ recall_number: '99003a' }), ctx);
 
       expect(
         log.mock.calls.filter(([message]) => message === 'Normalized CPSC recall number'),
@@ -653,7 +734,7 @@ describe('cpsc_get_recall', () => {
       expect(countNormalization).toHaveBeenCalledExactlyOnceWith(1);
     });
 
-    it.each(['25-036', ' 25036 ', '99003A'])(
+    it.each(['25-036', '99003A'])(
       'rejects %j without a lookup or normalization event when normalization is off',
       async (recall_number) => {
         const result = await runToolContract(createCpscGetRecall(false), { recall_number });
@@ -670,6 +751,34 @@ describe('cpsc_get_recall', () => {
         expect(countNormalization).not.toHaveBeenCalled();
       },
     );
+
+    it('rejects surrounding whitespace in the strict schema, while default pre-validation trims it before lookup', async () => {
+      const strict = createCpscGetRecall(false);
+      const uncoerced = await runToolContract(
+        strict,
+        { recall_number: ' 25036 ' },
+        { input: { coerce: false } },
+      );
+
+      expect(uncoerced.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+      expect(wireText(uncoerced)).toContain('"25043"');
+      expect(wireText(uncoerced)).not.toContain('"25-043"');
+      expect(mockGetByNumber).not.toHaveBeenCalled();
+      expect(countNormalization).not.toHaveBeenCalled();
+
+      mockGetByNumber.mockResolvedValueOnce(found({ RecallNumber: '25036' }));
+      const repaired = await runToolContract(strict, { recall_number: ' 25036 ' });
+
+      expect(repaired.structuredContent).toMatchObject({ recall_number: '25036' });
+      expect(wireText(repaired)).toContain('[25036]');
+      expect(mockGetByNumber).toHaveBeenCalledExactlyOnceWith('25036', expect.any(Object));
+      expect(countNormalization).not.toHaveBeenCalled();
+    });
 
     it('still looks up canonical numbers when normalization is off', async () => {
       mockGetByNumber.mockResolvedValueOnce(found({ RecallNumber: '99003a' }));
@@ -778,6 +887,583 @@ describe('cpsc_get_recall', () => {
       });
       expect(wireText(result)).toContain('recallNumber');
       expect(mockGetByNumber).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('missing-recall listing fallback (#49)', () => {
+    it('skips the listing service completely when the primary recall feed hits', async () => {
+      mockGetByNumber.mockResolvedValueOnce(found());
+      const result = await runToolContract(cpscGetRecall, { recall_number: '25043' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice_type: 'recall',
+        recall_number: '25043',
+      });
+      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+    });
+
+    it.each(['26282', '26-282'])(
+      'falls back to the recall listing on API miss for %s, omitting last_updated and cpsc_url',
+      async (recall_number) => {
+        const listingRecall = makeListingRecall();
+        mockGetByNumber.mockResolvedValueOnce(noneFound);
+        mockLookupMissingRecall.mockResolvedValueOnce(listingRecall);
+
+        const result = await runToolContract(cpscGetRecall, { recall_number });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockLookupMissingRecall).toHaveBeenCalledExactlyOnceWith(
+          '26282',
+          expect.any(Object),
+        );
+        expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+        expect(result.structuredContent).toMatchObject({
+          notice_type: 'recall',
+          recall_number: '26282',
+          recall_date: '2026-02-19',
+          title: listingRecall.title,
+          cpsc_url_corrected: listingRecall.cpscUrlCorrected,
+          remedy_options: ['Refund', 'Replace'],
+          remedy_instructions: listingRecall.remedySummary,
+          consumer_contact: null,
+          upcs: [],
+          images: [],
+          coordinated_recalls: [],
+          data_quality_notes: [listingRecall.sourceNote],
+        });
+        expect(result.structuredContent).not.toHaveProperty('last_updated');
+        expect(result.structuredContent).not.toHaveProperty('cpsc_url');
+        expect(result.structuredContent).not.toHaveProperty('warning_number');
+        expect(result.structuredContent).not.toHaveProperty('listing_date');
+
+        const text = wireText(result);
+        expect(text).toContain('# [26282]');
+        expect(text).toContain('Notice type: recall');
+        expect(text).toContain('Issued: 2026-02-19');
+        expect(text).not.toContain('Last updated:');
+        expect(text).toContain('cpsc_url_corrected (server-derived):');
+        expect(text).toContain(listingRecall.sourceNote);
+      },
+    );
+
+    it('adds missing-field data quality notes alongside listing provenance on sparse listing recalls', async () => {
+      const sparse = makeListingRecall({
+        description: null,
+        hazards: [],
+        products: [],
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockResolvedValueOnce(sparse);
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '26282' });
+
+      expect(result.isError).toBeFalsy();
+      expect(
+        (result.structuredContent as { data_quality_notes: string[] }).data_quality_notes,
+      ).toEqual([
+        'CPSC published no description text for this recall. Check the product names and CPSC recall page for model numbers.',
+        'CPSC listed no hazard description for this recall.',
+        'CPSC listed no product entries for this recall.',
+        sparse.sourceNote,
+      ]);
+    });
+
+    it('does not query the listing service when otherNumbers matched a lettered family', async () => {
+      mockGetByNumber.mockResolvedValueOnce({
+        recall: null,
+        otherNumbers: ['99163a', '99163b'],
+      });
+      const result = await runToolContract(cpscGetRecall, { recall_number: '99-163' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
+      });
+      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+    });
+
+    it('returns retryable upstream_error instead of not_found when the supplemental listing fails', async () => {
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockRejectedValueOnce(new Error('CSV fetch timed out'));
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '26282' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: expect.stringContaining('CSV fetch timed out'),
+          data: { reason: 'upstream_error', retryable: true },
+        },
+      });
+      expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+    });
+
+    it('routes non-retryable listing failure to upstream_rejected', async () => {
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockRejectedValueOnce(
+        new McpError(
+          JsonRpcErrorCode.ServiceUnavailable,
+          'CPSC listing CSV is missing required column "Recall Number".',
+          { retryable: false },
+        ),
+      );
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '26282' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_rejected', retryable: false },
+        },
+      });
+    });
+
+    it('hints at notice_type "warning" on both surfaces when a recall lookup misses on a warning number', async () => {
+      const warning = makeWarning();
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockResolvedValueOnce(null);
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '27-155' });
+
+      expect(result.isError).toBe(true);
+      expect(mockLookupWarningByNumber).toHaveBeenCalledExactlyOnceWith(
+        '27155',
+        expect.any(Object),
+        { includeCrossLinks: false },
+      );
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: {
+              hint: expect.stringContaining('notice_type "warning"'),
+            },
+          },
+        },
+      });
+      expect(wireText(result)).toContain('27155');
+      expect(wireText(result)).toContain('OurFunToys Youth ATVs');
+      expect(wireText(result)).toContain('notice_type "warning"');
+    });
+
+    it('still returns not_found with disclosure when the best-effort warning hint check fails', async () => {
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockResolvedValueOnce(null);
+      mockLookupWarningByNumber.mockRejectedValueOnce(new Error('warning CSV down'));
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '27155' });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: {
+              hint: expect.stringContaining('stop-use warnings could not be checked'),
+            },
+          },
+        },
+      });
+    });
+
+    it('rethrows caller cancellation during missing-recall fallback as cancelled', async () => {
+      const controller = new AbortController();
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockImplementationOnce(async () => {
+        const abortErr = new DOMException('Aborted', 'AbortError');
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+
+      const result = await runToolContract(
+        cpscGetRecall,
+        { recall_number: '26282' },
+        { context: { signal: controller.signal } },
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+  });
+
+  describe('stop-use product safety warnings (#46)', () => {
+    it('fetches a numbered stop-use warning, omitting recall-only fields and emitting listing_date', async () => {
+      const warning = makeWarning();
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '27-155',
+        notice_type: 'warning',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetByNumber).not.toHaveBeenCalled();
+      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupWarningByNumber).toHaveBeenCalledExactlyOnceWith(
+        '27155',
+        expect.any(Object),
+        { includeCrossLinks: true },
+      );
+      expect(result.structuredContent).toMatchObject({
+        notice_type: 'warning',
+        warning_number: '27155',
+        listing_date: '2026-12-20',
+        recall_date: '2026-12-10',
+        title: warning.title,
+        description: warning.description,
+        cpsc_url_corrected: warning.cpscUrlCorrected,
+        consumer_contact: null,
+        hazards: [{ description: 'Crash and injury hazard' }],
+        remedy_instructions: warning.consumerAction,
+        products: [{ name: 'OurFunToys Youth ATVs', units_recalled: 'About 200' }],
+        upcs: [],
+        injuries: 'None reported',
+        manufacturers: ['OurFunToys'],
+        retailers: ['Amazon.com'],
+        manufacturer_countries: ['China'],
+        images: [],
+        coordinated_recalls: [],
+        data_quality_notes: [],
+      });
+      expect(result.structuredContent).not.toHaveProperty('recall_number');
+      expect(result.structuredContent).not.toHaveProperty('remedy_options');
+      expect(result.structuredContent).not.toHaveProperty('last_updated');
+      expect(result.structuredContent).not.toHaveProperty('cpsc_url');
+      expect(result.structuredContent).not.toHaveProperty('notice');
+
+      const text = wireText(result);
+      expect(text).toContain('# [Warning 27155]');
+      expect(text).toContain('Notice type: warning');
+      expect(text).toContain('Warning number: 27155');
+      expect(text).toContain('Issued: 2026-12-10 | Warning listing updated: 2026-12-20');
+      expect(text).toContain('**✅ Consumer Action / Remedy (CPSC source text):**');
+      expect(text).toContain('_Not provided by CPSC. See the CPSC warning page._');
+      expect(text).not.toContain('See the CPSC recall page.');
+      expect(text).not.toContain('Last updated:');
+      expect(text).not.toContain('**✅ Remedy:** Not specified');
+      expect(text).toContain('View official CPSC warning page');
+    });
+
+    it('surfaces superseded_by_recall prominently on both surfaces', async () => {
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: makeWarning({
+          warningNumber: '25327',
+          supersededByRecall: '26792',
+          title: 'Superseded Product Warning',
+        }),
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '25-327',
+        notice_type: 'warning',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice_type: 'warning',
+        warning_number: '25327',
+        superseded_by_recall: '26792',
+      });
+      const text = wireText(result);
+      expect(text).toContain('**Superseded by recall:** 26792');
+    });
+
+    it('keeps 97041 warning and 97041 recall completely distinct', async () => {
+      mockGetByNumber.mockResolvedValueOnce(
+        found({ RecallNumber: '97041', Title: 'Toys and Rattle Recall' }),
+      );
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: makeWarning({
+          warningNumber: '97041',
+          warningDate: '1996-12-01',
+          title: 'CPSC Warns About Cabbage Patch Doll Hazard',
+        }),
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+
+      const recallRes = await runToolContract(cpscGetRecall, { recall_number: '97-041' });
+      const warningRes = await runToolContract(cpscGetRecall, {
+        recall_number: '97-041',
+        notice_type: 'warning',
+      });
+
+      expect(recallRes.structuredContent).toMatchObject({
+        notice_type: 'recall',
+        recall_number: '97041',
+        title: 'Toys and Rattle Recall',
+      });
+      expect(warningRes.structuredContent).toMatchObject({
+        notice_type: 'warning',
+        warning_number: '97041',
+        title: 'CPSC Warns About Cabbage Patch Doll Hazard',
+      });
+    });
+
+    it('emits an enrichment notice when superseded cross-links could not be checked', async () => {
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: makeWarning(),
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: true,
+      });
+
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '27155',
+        notice_type: 'warning',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice_type: 'warning',
+        notice: expect.stringContaining('Superseded-by-recall cross-links could not be checked'),
+      });
+      expect(wireText(result)).toContain('Superseded-by-recall cross-links could not be checked');
+    });
+
+    it('hints at notice_type "recall" when a warning lookup misses on a formal recall number', async () => {
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(
+        found({ RecallNumber: '25043', Title: 'ACME Widget Recall' }),
+      );
+
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '25043',
+        notice_type: 'warning',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: { hint: expect.stringContaining('notice_type "recall"') },
+          },
+        },
+      });
+      expect(wireText(result)).toContain('25043');
+      expect(wireText(result)).toContain('ACME Widget Recall');
+      expect(wireText(result)).toContain('notice_type "recall"');
+    });
+
+    it('hints at notice_type "recall" when a warning lookup misses on a supplemental listing recall number', async () => {
+      const listingRecall = makeListingRecall();
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockResolvedValueOnce(listingRecall);
+
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '26-282',
+        notice_type: 'warning',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(mockLookupMissingRecall).toHaveBeenCalledExactlyOnceWith('26282', expect.any(Object));
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: {
+              hint: `"26282" belongs to a CPSC recall (${listingRecall.title}) — call cpsc_get_recall with recall_number "26282" and notice_type "recall".`,
+            },
+          },
+        },
+      });
+      expect(wireText(result)).toContain('26282');
+      expect(wireText(result)).toContain(listingRecall.title);
+      expect(wireText(result)).toContain('notice_type "recall"');
+    });
+
+    it('skips lookupMissingRecall when primary getByNumber returns otherNumbers, and handles listing error or abort on warning miss', async () => {
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce({
+        recall: null,
+        otherNumbers: ['01160a', '01160b'],
+      });
+      const letteredMiss = await runToolContract(cpscGetRecall, {
+        recall_number: '01160',
+        notice_type: 'warning',
+      });
+      expect(letteredMiss.isError).toBe(true);
+      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockRejectedValueOnce(new Error('listing unavailable'));
+      const listingErr = await runToolContract(cpscGetRecall, {
+        recall_number: '26282',
+        notice_type: 'warning',
+      });
+      expect(listingErr.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: { hint: expect.stringContaining('Formal recalls could not be checked') },
+          },
+        },
+      });
+
+      const controller = new AbortController();
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupMissingRecall.mockImplementationOnce(async () => {
+        const abortErr = new DOMException('Aborted', 'AbortError');
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+      const aborted = await runToolContract(
+        cpscGetRecall,
+        { recall_number: '26282', notice_type: 'warning' },
+        { context: { signal: controller.signal } },
+      );
+      expect(aborted.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+
+    it('returns not_found when a warning lookup misses and no recall has that number', async () => {
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-20',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '99999',
+        notice_type: 'warning',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
+      });
+      expect(wireText(result)).toContain('stop-use');
+    });
+
+    it('maps warning lookup failures to upstream_error / upstream_rejected and rethrows caller abort', async () => {
+      mockLookupWarningByNumber.mockRejectedValueOnce(new Error('warning CSV timeout'));
+      const transient = await runToolContract(cpscGetRecall, {
+        recall_number: '27155',
+        notice_type: 'warning',
+      });
+      expect(transient.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_error', retryable: true },
+        },
+      });
+
+      mockLookupWarningByNumber.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Malformed CSV header.', {
+          retryable: false,
+        }),
+      );
+      const rejected = await runToolContract(cpscGetRecall, {
+        recall_number: '27155',
+        notice_type: 'warning',
+      });
+      expect(rejected.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_rejected', retryable: false },
+        },
+      });
+
+      const controller = new AbortController();
+      mockLookupWarningByNumber.mockImplementationOnce(async () => {
+        const abortErr = new DOMException('Aborted', 'AbortError');
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+      const cancelled = await runToolContract(
+        cpscGetRecall,
+        { recall_number: '27155', notice_type: 'warning' },
+        { context: { signal: controller.signal } },
+      );
+      expect(cancelled.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+
+    it('rejects an invalid notice_type before calling any service', async () => {
+      const result = await runToolContract(cpscGetRecall, {
+        recall_number: '25043',
+        notice_type: 'advisory',
+      } as never);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+      expect(mockGetByNumber).not.toHaveBeenCalled();
+      expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+    });
+
+    it('renders every optional field independently in format() when all are populated at once', () => {
+      const text = formatText(
+        makeFormatResult({
+          notice_type: 'warning',
+          recall_number: 'MCPPARITY1Z',
+          warning_number: 'MCPPARITY2Z',
+          superseded_by_recall: 'MCPPARITY3Z',
+          listing_date: 'MCPPARITY4Z',
+          last_updated: 'MCPPARITY5Z',
+          remedy_options: ['MCPPARITY6Z'],
+          cpsc_url: 'https://www.cpsc.gov/Recalls/2026/MCPPARITY7Z',
+          cpsc_url_corrected: 'https://www.cpsc.gov/Warnings/2026/MCPPARITY8Z',
+        }),
+      );
+
+      for (const sentinel of [
+        'warning',
+        'MCPPARITY1Z',
+        'MCPPARITY2Z',
+        'MCPPARITY3Z',
+        'MCPPARITY4Z',
+        'MCPPARITY5Z',
+        'MCPPARITY6Z',
+        'MCPPARITY7Z',
+        'MCPPARITY8Z',
+      ]) {
+        expect(text).toContain(sentinel);
+      }
     });
   });
 });

@@ -54,6 +54,7 @@ const makeFormatResult = (
 ) => ({
   recalls: [
     {
+      notice_type: 'recall' as const,
       recall_number: '25043',
       recall_date: '2025-03-15',
       title: 'ACME Widget Recall',
@@ -81,7 +82,76 @@ vi.mock('@/services/cpsc-recall/cpsc-recall-service.js', () => ({
   initCpscRecallService: vi.fn(),
 }));
 
+vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/cpsc-recall/cpsc-listing-service.js')>()),
+  getCpscListingService: vi.fn(),
+}));
+
+import {
+  getCpscListingService,
+  type ListingRecall,
+  type SafetyWarning,
+} from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
+
+const makeListingRecall = (overrides?: Partial<ListingRecall>): ListingRecall => ({
+  recallNumber: '26282',
+  recallDate: '2026-03-18',
+  title: 'Weber Recalls Over 3.2 Million Metal Wire Bristle Grill Brushes Due to Ingestion Hazard',
+  description: 'Metal wire bristle grill brushes.',
+  hazards: ['Ingestion hazard'],
+  remedyOptions: ['Refund', 'Replace'],
+  remedySummary: 'Stop using immediately.',
+  injuries: 'Four ingestion injuries.',
+  products: [
+    {
+      Name: 'Weber Metal Wire Bristle Grill Brushes',
+      Description: '',
+      Model: '',
+      Type: '',
+      CategoryID: '',
+      NumberOfUnits: 'About 3.2 million',
+    },
+  ],
+  manufacturers: [],
+  importers: ['Weber-Stephen Products LLC'],
+  retailers: ['Home Depot'],
+  distributors: [],
+  manufacturerCountries: ['China'],
+  cpscUrlCorrected:
+    'https://www.cpsc.gov/Recalls/2026/Weber-Recalls-Over-3-2-Million-Metal-Wire-Bristle-Grill-Brushes-Due-to-Ingestion-Hazard',
+  sourceNote:
+    'Sourced from CPSC recall listing (updated 2026-03-20); absent from the primary CPSC recall feed. Use cpsc_url_corrected or look up the recall number on cpsc.gov to verify.',
+  ...overrides,
+});
+
+const makeWarning = (overrides?: Partial<SafetyWarning>): SafetyWarning => ({
+  warningNumber: '27155',
+  warningDate: '2026-03-16',
+  title: 'CPSC Warns Consumers to Immediately Stop Using OurFunToys Youth ATVs Due to Crash Hazard',
+  description: 'Youth ATVs fail mandatory ATV safety standards.',
+  hazards: ['Crash hazard'],
+  consumerAction: 'Stop using immediately.',
+  injuries: 'None reported',
+  products: [
+    {
+      Name: 'OurFunToys Youth ATVs',
+      Description: '',
+      Model: '',
+      Type: '',
+      CategoryID: '',
+      NumberOfUnits: 'About 200',
+    },
+  ],
+  manufacturers: ['OurFunToys'],
+  importers: [],
+  retailers: ['Amazon.com'],
+  distributors: [],
+  manufacturerCountries: ['China'],
+  cpscUrlCorrected:
+    'https://www.cpsc.gov/Warnings/2026/CPSC-Warns-Consumers-to-Immediately-Stop-Using-OurFunToys-Youth-ATVs-Due-to-Crash-Hazard',
+  ...overrides,
+});
 
 /** The tool's declared error contract types the `ctx` its handler receives. */
 type GetRecentContext = HandlerContext<ReasonOf<typeof cpscGetRecent.errors>>;
@@ -101,11 +171,28 @@ const wireText = (result: { content?: ReadonlyArray<{ type: string; text?: strin
 describe('cpsc_get_recent', () => {
   let ctx: GetRecentContext;
   const mockGetRecent = vi.fn();
+  const mockGetMissingRecallsForList = vi.fn();
+  const mockGetWarningsForRecallCount = vi.fn();
+  const mockGetWarnings = vi.fn();
 
   beforeEach(() => {
     ctx = createMockContext({ errors: cpscGetRecent.errors });
     vi.mocked(getCpscRecallService).mockReturnValue({ getRecent: mockGetRecent } as never);
+    vi.mocked(getCpscListingService).mockReturnValue({
+      getMissingRecallsForList: mockGetMissingRecallsForList,
+      getWarningsForRecallCount: mockGetWarningsForRecallCount,
+      getWarnings: mockGetWarnings,
+    } as never);
     mockGetRecent.mockReset();
+    mockGetMissingRecallsForList.mockReset().mockResolvedValue({ recalls: [] });
+    mockGetWarningsForRecallCount.mockReset().mockResolvedValue({
+      warnings: [],
+      unavailable: false,
+    });
+    mockGetWarnings.mockReset().mockResolvedValue({
+      warnings: [],
+      crossLinksUnavailable: false,
+    });
   });
 
   describe('UTC calendar window', () => {
@@ -225,6 +312,7 @@ describe('cpsc_get_recent', () => {
         '',
         '---',
         '**2025-03-15** — [25043] ACME Widget Recall',
+        'Notice type: recall',
         'CPSC source fields:',
         'Hazard: Fire hazard  |  Remedy: Refund',
         'Products: ACME Widget',
@@ -671,6 +759,7 @@ describe('cpsc_get_recent', () => {
         .recalls;
 
       expect(Object.keys(row ?? {})).toEqual([
+        'notice_type',
         'recall_number',
         'recall_date',
         'title',
@@ -775,6 +864,513 @@ describe('cpsc_get_recent', () => {
         },
       });
       expect(mockGetRecent).not.toHaveBeenCalled();
+    });
+
+    it('applies defaults for blank days, limit, and offset from form-based clients (#51)', async () => {
+      const rows = Array.from({ length: 25 }, (_, i) =>
+        makeRaw({ RecallNumber: String(25100 + i) }),
+      );
+      mockGetRecent.mockResolvedValueOnce(rows);
+      const result = await runToolContract(cpscGetRecent, {
+        days: '',
+        limit: '',
+        offset: '',
+      } as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        period: { days: 30 },
+        total_found: 25,
+        offset: 0,
+        has_more: true,
+        truncated: true,
+      });
+      expect((result.structuredContent as { recalls: unknown[] }).recalls).toHaveLength(20);
+      expect(wireText(result)).toContain('(30 days)');
+      expect(wireText(result)).toContain('repeat with offset 20');
+    });
+  });
+
+  describe('missing-recalls merging & warnings_found (#49, #46)', () => {
+    it('merges in-window missing recalls, deduplicates against API rows, excludes out-of-window rows, and sorts newest-first', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-03-20T12:00:00Z'));
+        mockGetRecent.mockResolvedValueOnce([
+          makeRaw({
+            RecallNumber: '26300',
+            RecallDate: '2026-03-19T00:00:00',
+            Title: 'Newest API Recall',
+          }),
+          makeRaw({
+            RecallNumber: '26100',
+            RecallDate: '2026-03-15T00:00:00',
+            Title: 'Older API Recall',
+          }),
+        ]);
+        const missingInWindow = makeListingRecall({
+          recallNumber: '26282',
+          recallDate: '2026-03-18',
+          title: 'Weber Grill Brushes',
+        });
+        const dupByNumber = makeListingRecall({
+          recallNumber: '26300',
+          recallDate: '2026-03-19',
+          title: 'Different Title Same Number',
+        });
+        const dupByTitle = makeListingRecall({
+          recallNumber: '26999',
+          recallDate: '2026-03-16',
+          title: 'older api recall!',
+        });
+        const outOfWindow = makeListingRecall({
+          recallNumber: '25163',
+          recallDate: '2025-12-01',
+          title: 'Old Missing Recall',
+        });
+        mockGetMissingRecallsForList.mockResolvedValueOnce({
+          recalls: [missingInWindow, dupByNumber, dupByTitle, outOfWindow],
+        });
+
+        const result = await runToolContract(cpscGetRecent, { days: 10 });
+        const sc = result.structuredContent as {
+          recalls: Array<Record<string, unknown>>;
+          total_found: number;
+          warnings_found: number;
+        };
+
+        expect(result.isError).toBeFalsy();
+        expect(sc.total_found).toBe(3);
+        expect(sc.warnings_found).toBe(0);
+        expect(sc.recalls.map((r) => [r.recall_number, r.recall_date])).toEqual([
+          ['26300', '2026-03-19'],
+          ['26282', '2026-03-18'],
+          ['26100', '2026-03-15'],
+        ]);
+
+        const mergedListingRow = sc.recalls[1]!;
+        expect(mergedListingRow).toMatchObject({
+          notice_type: 'recall',
+          recall_number: '26282',
+          cpsc_url_corrected: missingInWindow.cpscUrlCorrected,
+          remedy_options: ['Refund', 'Replace'],
+          data_quality_notes: [missingInWindow.sourceNote],
+        });
+        expect(mergedListingRow).not.toHaveProperty('cpsc_url');
+
+        const text = wireText(result);
+        expect(text).toContain('[26282] Weber Grill Brushes');
+        expect(text).toContain('cpsc_url_corrected (server-derived):');
+        expect(text).toContain(missingInWindow.sourceNote);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reports warnings_found for in-window warnings only and adds a notice when non-zero', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-03-20T12:00:00Z'));
+        mockGetRecent.mockResolvedValueOnce([
+          makeRaw({ RecallNumber: '26300', RecallDate: '2026-03-19T00:00:00' }),
+        ]);
+        mockGetWarningsForRecallCount.mockResolvedValueOnce({
+          warnings: [
+            makeWarning({ warningNumber: '27155', warningDate: '2026-03-16' }),
+            makeWarning({ warningNumber: '27154', warningDate: '2026-03-11' }),
+            makeWarning({ warningNumber: '26001', warningDate: '2026-01-01' }),
+          ],
+          unavailable: false,
+        });
+
+        const result = await runToolContract(cpscGetRecent, { days: 10 });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          total_found: 1,
+          warnings_found: 2,
+          notice: expect.stringContaining('notice_type "warning"'),
+        });
+        const text = wireText(result);
+        expect(text).toContain('Stop-use warnings in this window: 2');
+        expect(text).toContain('2 CPSC stop-use product safety warnings');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('omits warnings_found (never 0) and discloses when the warning listing is unavailable', async () => {
+      mockGetRecent.mockResolvedValueOnce([makeRaw()]);
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [],
+        unavailable: true,
+        unavailableDetail: 'timeout',
+      });
+
+      const result = await runToolContract(cpscGetRecent, { days: 7 });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('warnings_found');
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('stop-use product safety warning count was unavailable'),
+      });
+      expect(wireText(result)).toContain('stop-use product safety warning count was unavailable');
+    });
+
+    it.each(['loading', 'unavailable'] as const)(
+      'discloses degraded missing recalls when supplemental listing is %s',
+      async (degradedReason) => {
+        mockGetRecent.mockResolvedValueOnce([makeRaw()]);
+        mockGetMissingRecallsForList.mockResolvedValueOnce({
+          recalls: [],
+          degradedReason,
+          degradedDetail: 'detail',
+        });
+
+        const result = await runToolContract(cpscGetRecent, { days: 7 });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          total_found: 1,
+          notice: expect.stringContaining('primary CPSC recall feed only'),
+        });
+        expect(wireText(result)).toContain('primary CPSC recall feed only');
+      },
+    );
+
+    it('aborts auxiliary listing calls immediately when the primary recent fetch fails', async () => {
+      let missingSignal: AbortSignal | undefined;
+      let warningsSignal: AbortSignal | undefined;
+      mockGetMissingRecallsForList.mockImplementationOnce((auxCtx: { signal?: AbortSignal }) => {
+        missingSignal = auxCtx.signal;
+        return new Promise((_resolve, reject) => {
+          auxCtx.signal?.addEventListener('abort', () => reject(auxCtx.signal?.reason), {
+            once: true,
+          });
+        });
+      });
+      mockGetWarningsForRecallCount.mockImplementationOnce((auxCtx: { signal?: AbortSignal }) => {
+        warningsSignal = auxCtx.signal;
+        return new Promise((_resolve, reject) => {
+          auxCtx.signal?.addEventListener('abort', () => reject(auxCtx.signal?.reason), {
+            once: true,
+          });
+        });
+      });
+      mockGetRecent.mockRejectedValueOnce(new Error('primary outage'));
+
+      const result = await runToolContract(cpscGetRecent, { days: 7 });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'upstream_error' } },
+      });
+      expect(missingSignal?.aborted).toBe(true);
+      expect(warningsSignal?.aborted).toBe(true);
+    });
+
+    it('rethrows caller cancellation as cancelled', async () => {
+      const controller = new AbortController();
+      mockGetRecent.mockImplementationOnce(async () => {
+        const abortErr = new DOMException('Aborted', 'AbortError');
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+
+      const result = await runToolContract(
+        cpscGetRecent,
+        { days: 7 },
+        { context: { signal: controller.signal } },
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+  });
+
+  describe('stop-use product safety warnings mode (#46)', () => {
+    it('lists in-window stop-use warnings with listing_date, superseded_by_recall, and unnumbered warning notes', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-03-20T12:00:00Z'));
+        const numbered = makeWarning({
+          warningNumber: '25327',
+          warningDate: '2026-03-19',
+          supersededByRecall: '26792',
+          title: 'Superseded Safety Warning',
+        });
+        const { warningNumber: _omitted, ...unnumberedBase } = makeWarning({
+          warningDate: '2026-03-15',
+          title: 'Mueller Austria Unnumbered Warning',
+          hazards: [],
+          products: [],
+        });
+        const unnumbered: SafetyWarning = unnumberedBase;
+        const outsideWindow = makeWarning({
+          warningNumber: '24001',
+          warningDate: '2025-01-01',
+          title: 'Old Warning',
+        });
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [numbered, unnumbered, outsideWindow],
+          listingDate: '2026-03-20',
+          crossLinksUnavailable: false,
+        });
+
+        const result = await runToolContract(cpscGetRecent, {
+          days: 10,
+          notice_type: 'warning',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockGetRecent).not.toHaveBeenCalled();
+        expect(mockGetWarnings).toHaveBeenCalledExactlyOnceWith(expect.any(Object), {
+          includeCrossLinks: true,
+        });
+
+        const sc = result.structuredContent as {
+          recalls: Array<Record<string, unknown>>;
+          total_found: number;
+          listing_date: string;
+        };
+        expect(sc.total_found).toBe(2);
+        expect(sc.listing_date).toBe('2026-03-20');
+        expect(sc).not.toHaveProperty('warnings_found');
+        expect(sc).not.toHaveProperty('notice');
+
+        expect(sc.recalls[0]).toMatchObject({
+          notice_type: 'warning',
+          warning_number: '25327',
+          superseded_by_recall: '26792',
+          recall_date: '2026-03-19',
+          cpsc_url_corrected: numbered.cpscUrlCorrected,
+        });
+        expect(sc.recalls[0]).not.toHaveProperty('recall_number');
+        expect(sc.recalls[0]).not.toHaveProperty('remedy_options');
+        expect(sc.recalls[0]).not.toHaveProperty('cpsc_url');
+
+        expect(sc.recalls[1]).toMatchObject({
+          notice_type: 'warning',
+          recall_date: '2026-03-15',
+          title: 'Mueller Austria Unnumbered Warning',
+          data_quality_notes: [
+            'CPSC listed no hazard description for this stop-use warning.',
+            'CPSC listed no product entries for this stop-use warning.',
+            'CPSC published this stop-use warning without a warning number.',
+          ],
+        });
+        expect(sc.recalls[1]).not.toHaveProperty('warning_number');
+
+        const text = wireText(result);
+        expect(text).toContain('# Recent CPSC Stop-Use Warnings');
+        expect(text).toContain('Warning listing updated: 2026-03-20');
+        expect(text).toContain('[Warning 25327] Superseded Safety Warning');
+        expect(text).toContain('Warning number: 25327');
+        expect(text).toContain('**Superseded by recall:** 26792');
+        expect(text).toContain('[Unnumbered warning] Mueller Austria Unnumbered Warning');
+        expect(text).toContain('Notice type: warning');
+        expect(text).not.toContain('Remedy:');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('discloses crossLinksUnavailable alongside empty-window and offset-past-end notices in warning mode', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-03-20T12:00:00Z'));
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [],
+          listingDate: '2026-03-20',
+          crossLinksUnavailable: true,
+        });
+
+        const empty365 = await runToolContract(cpscGetRecent, {
+          days: 365,
+          notice_type: 'warning',
+        });
+        expect(empty365.isError).toBeFalsy();
+        expect(empty365.structuredContent).toMatchObject({
+          total_found: 0,
+          notice: expect.stringContaining('cpsc_search_recalls with notice_type "warning"'),
+        });
+        expect((empty365.structuredContent as { notice: string }).notice).toContain(
+          'Superseded-by-recall cross-links could not be checked',
+        );
+
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [makeWarning({ warningDate: '2026-03-19' })],
+          listingDate: '2026-03-20',
+          crossLinksUnavailable: false,
+        });
+        const pastEnd = await runToolContract(cpscGetRecent, {
+          days: 10,
+          offset: 5,
+          notice_type: 'warning',
+        });
+        expect(pastEnd.structuredContent).toMatchObject({
+          recalls: [],
+          total_found: 1,
+          has_more: false,
+          notice: expect.stringContaining('1 stop-use warning in this window'),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('paginates warnings with offset and limit', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-03-20T12:00:00Z'));
+        const warnings = Array.from({ length: 5 }, (_, i) =>
+          makeWarning({
+            warningNumber: `2715${5 - i}`,
+            warningDate: `2026-03-1${9 - i}`,
+            title: `Warning ${i}`,
+          }),
+        );
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings,
+          listingDate: '2026-03-20',
+          crossLinksUnavailable: false,
+        });
+
+        const page = await runToolContract(cpscGetRecent, {
+          days: 30,
+          limit: 2,
+          offset: 2,
+          notice_type: 'warning',
+        });
+
+        expect(page.structuredContent).toMatchObject({
+          total_found: 5,
+          offset: 2,
+          has_more: true,
+          truncated: true,
+        });
+        expect(
+          (page.structuredContent as { recalls: Array<{ warning_number: string }> }).recalls.map(
+            (r) => r.warning_number,
+          ),
+        ).toEqual(['27153', '27152']);
+
+        const manyWarnings = Array.from({ length: 1_001 }, (_, i) =>
+          makeWarning({
+            warningNumber: String(30000 + i),
+            warningDate: '2026-03-19',
+            title: `Warning ${i}`,
+          }),
+        );
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: manyWarnings,
+          listingDate: '2026-03-20',
+          crossLinksUnavailable: false,
+        });
+        const capped = await runToolContract(cpscGetRecent, {
+          days: 30,
+          limit: 1_001,
+          notice_type: 'warning',
+        });
+        expect(capped.structuredContent).toMatchObject({
+          total_found: 1_001,
+          has_more: true,
+          notice:
+            'Returned 1000 of the 1001 requested stop-use warnings: a page holds at most 1000 stop-use warnings. Continue with offset 1000 for the rest.',
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('maps warning listing failures to upstream_error / upstream_rejected and rethrows caller abort', async () => {
+      mockGetWarnings.mockRejectedValueOnce(new Error('warning feed down'));
+      const transient = await runToolContract(cpscGetRecent, {
+        days: 7,
+        notice_type: 'warning',
+      });
+      expect(transient.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_error', retryable: true },
+        },
+      });
+
+      mockGetWarnings.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Missing required column.', {
+          retryable: false,
+        }),
+      );
+      const rejected = await runToolContract(cpscGetRecent, {
+        days: 7,
+        notice_type: 'warning',
+      });
+      expect(rejected.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_rejected', retryable: false },
+        },
+      });
+
+      const controller = new AbortController();
+      mockGetWarnings.mockImplementationOnce(async () => {
+        const abortErr = new DOMException('Aborted', 'AbortError');
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+      const cancelled = await runToolContract(
+        cpscGetRecent,
+        { days: 7, notice_type: 'warning' },
+        { context: { signal: controller.signal } },
+      );
+      expect(cancelled.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+
+    it('rejects invalid notice_type before calling any service', async () => {
+      const result = await runToolContract(cpscGetRecent, {
+        days: 7,
+        notice_type: 'alert',
+      } as never);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+      expect(mockGetRecent).not.toHaveBeenCalled();
+      expect(mockGetWarnings).not.toHaveBeenCalled();
+    });
+
+    it('renders every optional field independently in format() when all are populated at once', () => {
+      const text = formatText(
+        makeFormatResult(
+          {
+            notice_type: 'warning',
+            recall_number: 'MCPPARITY1Z',
+            warning_number: 'MCPPARITY2Z',
+            superseded_by_recall: 'MCPPARITY3Z',
+            remedy_options: ['MCPPARITY4Z'],
+            cpsc_url: 'https://www.cpsc.gov/Recalls/2026/MCPPARITY5Z',
+            cpsc_url_corrected: 'https://www.cpsc.gov/Warnings/2026/MCPPARITY6Z',
+          },
+          {
+            warnings_found: 900000001,
+            listing_date: 'MCPPARITY7Z',
+          },
+        ),
+      );
+
+      for (const sentinel of [
+        'warning',
+        'MCPPARITY1Z',
+        'MCPPARITY2Z',
+        'MCPPARITY3Z',
+        'MCPPARITY4Z',
+        'MCPPARITY5Z',
+        'MCPPARITY6Z',
+        '900000001',
+        'MCPPARITY7Z',
+      ]) {
+        expect(text).toContain(sentinel);
+      }
     });
   });
 });
