@@ -1,0 +1,332 @@
+[
+  {
+    "RecallNo": "03033",
+    "Firm": "STK International",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2002-11-11T00:00:00",
+    "Act": "FHSA",
+    "Fine": "$150,000.00",
+    "FiscalYear": "2002",
+    "ReleaseTitle": "California Company Pleads Guilty To Importing and Selling Dangerous Children's Toys",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2003/California-Company-Pleads-Guilty-To-Importing-and-Selling-Dangerous-Childrens-Toys-",
+    "PenaltyID": 210,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Toy Miscellaneous",
+        "CategoryID": "2198"
+      }
+    ]
+  },
+  {
+    "RecallNo": "03033",
+    "Firm": "STK International",
+    "PenaltyType": "Criminal",
+    "PenaltyDate": "2002-11-11T00:00:00",
+    "Act": "FHSA",
+    "Fine": "$120,000.00",
+    "FiscalYear": "2003",
+    "ReleaseTitle": "California Company Pleads Guilty To Importing and Selling Dangerous Children's Toys",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2003/California-Company-Pleads-Guilty-To-Importing-and-Selling-Dangerous-Childrens-Toys-",
+    "PenaltyID": 211,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Toy Miscellaneous",
+        "CategoryID": "2198"
+      }
+    ]
+  },
+  {
+    "RecallNo": "99999",
+    "Firm": "LM Import-Export",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2012-04-30T00:00:00",
+    "Act": "CPSA / FHSA",
+    "Fine": null,
+    "FiscalYear": "2012",
+    "ReleaseTitle": "Consent Decree for Payment of Civil Penalty",
+    "ReleaseURL": "https://www.cpsc.gov/Global/Business-and-Manufacturing/Civil%20Penalties/LMconsent_decree_penalty_payment_04_30_2012.pdf",
+    "PenaltyID": 344,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Toy Miscellaneous",
+        "CategoryID": "2198"
+      }
+    ]
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 405,
+    "CompanyID": "15848",
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 406,
+    "CompanyID": "15848",
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 407,
+    "CompanyID": "15848",
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 408,
+    "CompanyID": "15848",
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 409,
+    "CompanyID": "15848",
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 410,
+    "CompanyID": "15848",
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "26560",
+    "Firm": "Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-06-16T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$8,500,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Daikin Agrees to Pay $8.5 Million Civil Penalty for Failure to Immediately Report PTACs that Posed a Fire Hazard",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Daikin-Agrees-to-Pay-8-5-Million-Civil-Penalty-for-Failure-to-Immediately-Report-PTACs-that-Posed-a-Fire-Hazard",
+    "PenaltyID": 400,
+    "CompanyID": "15848",
+    "ProductTypes": [
+      {
+        "Type": "Air Conditioners",
+        "CategoryID": "381"
+      }
+    ]
+  },
+  {
+    "RecallNo": "86046",
+    "Firm": "ABC DISTRIBUTING, INC.",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "1986-07-31T00:00:00",
+    "Act": "CPSA BANm",
+    "Fine": "$2,000.00",
+    "FiscalYear": "1986",
+    "ReleaseTitle": "Garbage Hauler Pays Fine, Agrees To Stop Distributing Banned Refuse Binsz",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/1986/Garbage-Hauler-Pays-Fine-Agrees-To-Stop-Distributing-Banned-Refuse-Bins",
+    "PenaltyID": 48,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Garbage Cans",
+        "CategoryID": "1966"
+      }
+    ]
+  },
+  {
+    "RecallNo": "15082",
+    "Firm": "General Electric",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2015-02-19T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$3,500,000.00",
+    "FiscalYear": "2015",
+    "ReleaseTitle": "General Electric Agrees to $3.5 Million Civil Penalty, Internal Compliance Program for Failure to Report Defective Ranges and Dishwashers",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2015/General-Electric-Agrees-to-35-Million-Dollar-Civil-Penalty",
+    "PenaltyID": 363,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Dishwashers",
+        "CategoryID": "1912"
+      },
+      {
+        "Type": "Ovens/Stoves/Ranges/Microwaves",
+        "CategoryID": "2056"
+      }
+    ]
+  },
+  {
+    "RecallNo": "01226",
+    "Firm": "Midwest Fireworks and Display",
+    "PenaltyType": "Criminal",
+    "PenaltyDate": "2001-09-06T00:00:00",
+    "Act": "NULL",
+    "Fine": null,
+    "FiscalYear": "2001",
+    "ReleaseTitle": "Illinois Man Sentenced for Selling Illegal Fireworks",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2001/Illinois-Man-Sentenced-for-Selling-Illegal-Fireworks-",
+    "PenaltyID": 193,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Fireworks & Accessories",
+        "CategoryID": "1944"
+      }
+    ]
+  },
+  {
+    "RecallNo": "26660",
+    "Firm": "Johnson Health Tech of North America",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2026-08-04T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$16,875,000.00",
+    "FiscalYear": "2026",
+    "ReleaseTitle": "Johnson Health Tech Trading Agrees to Pay $16.875 Million Civil Penalty for Failure to Immediately Report Fall Hazard with Horizon T101-05 Treadmills",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2026/Johnson-Health-Tech-Trading-Agrees-to-Pay-16875-Million-Civil-Penalty-for-Failure-to-Immediately-Report-Fall-Hazard-with-Horizon-T101-05-Treadmills",
+    "PenaltyID": 403,
+    "CompanyID": "16352",
+    "ProductTypes": [
+      {
+        "Type": "Exercise Equipment",
+        "CategoryID": "755"
+      }
+    ]
+  },
+  {
+    "RecallNo": "99999",
+    "Firm": "Aluminum Products",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "1973-01-01T00:00:00",
+    "Act": "CPSA BAN",
+    "Fine": "$2,000.00",
+    "FiscalYear": "1980",
+    "ReleaseTitle": "NA",
+    "ReleaseURL": "https://www.cpsc.govNA",
+    "PenaltyID": 6,
+    "CompanyID": null,
+    "ProductTypes": [
+      {
+        "Type": "Garbage Cans",
+        "CategoryID": "1966"
+      }
+    ]
+  },
+  {
+    "RecallNo": "99999",
+    "Firm": "Amerex",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "1973-01-01T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$30,000.00",
+    "FiscalYear": "1991",
+    "ReleaseTitle": "NA",
+    "ReleaseURL": "https://www.cpsc.govNA",
+    "PenaltyID": 67,
+    "CompanyID": null,
+    "ProductTypes": []
+  },
+  {
+    "RecallNo": "23087",
+    "Firm": "Peloton Interactive, Inc.",
+    "PenaltyType": "Civil",
+    "PenaltyDate": "2023-01-15T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$19,000,000.00",
+    "FiscalYear": "2023",
+    "ReleaseTitle": "Peloton Agrees to Pay $19 Million Civil Penalty for Failure to Immediately Report Tread+ Treadmill Entrapment Hazards and for Distributing Recalled Treadmills",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2023/Peloton-Agrees-to-Pay-19-Million-Civil-Penalty-for-Failure-to-Immediately-Report-Tread-Treadmill-Entrapment-Hazards-and-for-Distributing-Recalled-Treadmills",
+    "PenaltyID": 392,
+    "CompanyID": "P1762",
+    "ProductTypes": [
+      {
+        "Type": "Exercise Equipment",
+        "CategoryID": "3277"
+      }
+    ]
+  },
+  {
+    "RecallNo": "81003",
+    "Firm": "Kawasaki Motors Corp., U.S.A.",
+    "PenaltyType": "civil",
+    "PenaltyDate": "1981-01-06T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$90,000.00",
+    "FiscalYear": "1981",
+    "ReleaseTitle": "Recall Program To Correct Snowmobiles Arranged By Commission And Kawasaki Motors",
+    "ReleaseURL": "https://www.cpsc.gov/Recalls/1981/Recall-Program-To-Correct-Snowmobiles-Arranged-By-Commission-And-Kawasaki-Motors",
+    "PenaltyID": 26,
+    "CompanyID": "K0550",
+    "ProductTypes": [
+      {
+        "Type": "Snowmobiles",
+        "CategoryID": "2138"
+      }
+    ]
+  },
+  {
+    "RecallNo": "22204",
+    "Firm": "Segway Powersports Inc.",
+    "PenaltyType": "civil",
+    "PenaltyDate": "2022-08-24T00:00:00",
+    "Act": "CPSA",
+    "Fine": "$5,000,000.00",
+    "FiscalYear": "2022",
+    "ReleaseTitle": "Segway Powersports Assessed $5 Million Civil Penalty for Unlawfully Importing ATVs",
+    "ReleaseURL": "https://www.cpsc.gov/Newsroom/News-Releases/2022/Segway-Powersports-Assessed-5-Million-Civil-Penalty-for-Unlawfully-Importing-ATVs",
+    "PenaltyID": 390,
+    "CompanyID": "S4633",
+    "ProductTypes": [
+      {
+        "Type": "All Terrain Vehicles (ATVs)",
+        "CategoryID": "1817"
+      }
+    ]
+  }
+]
