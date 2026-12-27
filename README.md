@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/cpsc-recalls-mcp-server</h1>
-  <p><b>Search and retrieve US consumer product recalls from the CPSC (Consumer Product Safety Commission) via MCP. STDIO or Streamable HTTP.</b>
-  <div>3 Tools • 1 Skill</div>
+  <p><b>Search and retrieve US consumer product recalls, stop-use safety warnings, enforcement penalties, and SaferProducts.gov incident reports from the CPSC via MCP. STDIO or Streamable HTTP.</b>
+  <div>5 Tools • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/cpsc-recalls-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/cpsc-recalls-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/cpsc-recalls-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/cpsc-recalls-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/cpsc-recalls-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/cpsc-recalls-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,21 +29,23 @@
 
 ## Overview
 
-Consumer product recalls from the CPSC [saferproducts.gov](https://www.saferproducts.gov/) database — toys, electronics, furniture, appliances, children's products, tools, and clothing. Search recalls by product, brand, retailer, or hazard, fetch full detail for a specific recall number, or pull a recent-recalls feed for a date window.
+Consumer product safety data from the US Consumer Product Safety Commission ([saferproducts.gov](https://www.saferproducts.gov/) and [cpsc.gov](https://www.cpsc.gov/)) — toys, electronics, furniture, appliances, children's products, tools, and clothing. Search formal recalls (including notices absent from the primary feed via CPSC's supplemental recall listing) and stop-use product safety warnings, inspect a single recall or warning by number, pull a recent-notices feed, check civil and criminal enforcement penalties, or search unverified public consumer incident reports on SaferProducts.gov.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `cpsc_search_recalls` | Search by product, company, UPC, hazard, reported incident, remedy, or date, with offset paging |
-| `cpsc_get_recall` | Full detail for a single recall by recall number — hazards, remedy, products, injuries, images, and the official CPSC page |
-| `cpsc_get_recent` | Fetch the most recent recalls ordered newest-first, scoped to a configurable date window |
+| `cpsc_search_recalls` | Search recalls or stop-use warnings by product, company, country, UPC, hazard, incident, remedy, or date, with optional descriptions, counts, and offset paging |
+| `cpsc_get_recall` | Full detail for one recall or stop-use warning by number — hazards, remedy/consumer action, products, injuries, images, and the official CPSC page |
+| `cpsc_get_recent` | Fetch the most recent recalls or stop-use warnings ordered newest-first, scoped to a configurable UTC date window |
+| `cpsc_search_penalties` | Search and browse CPSC civil and criminal enforcement penalties (FY 1977–present) by company, product, penalty type, and date range |
+| `cpsc_search_reports` | Search unverified public consumer incident reports on SaferProducts.gov by keyword, publication date, and severity, with pre-paging summaries |
 
 ### Skills
 
 | Skill | Description |
 |:---|:---|
-| `cpsc-recalls-guide` | Find and confirm US consumer product recalls with the `cpsc_*` tools — search formulation, recall-number quirks, and when an empty result proves nothing |
+| `cpsc-recalls-guide` | Find and confirm US consumer product recalls, stop-use warnings, CPSC enforcement penalties, and public incident reports with the `cpsc_*` tools — search gates, identifier quirks, and caveats |
 
 CPSC covers consumer products, including some that sit next to another agency's domain: child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks. Food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies; every response carries this jurisdiction note.
 
@@ -51,32 +53,48 @@ CPSC covers consumer products, including some that sit next to another agency's 
 
 ### `cpsc_search_recalls` <sub>tool</sub>
 
-- Combine one or more criteria with AND. Search by title, product name, manufacturer, importer, distributor, retailer, description, remedy instructions, hazard, or injury narrative. Use `date_start`/`date_end` for issue dates and `updated_start`/`updated_end` for last publication dates.
-- Each text filter matches every word as a case-insensitive substring in any order. Use `remedy_option` for an exact classified remedy and `upc` for a barcode or its final six or more digits. In a description that lists several barcodes side by side, search each printed code separately. Check numeric matches against the full recall.
-- Results include issue and last-published dates, hazards, injury narratives, remedies, products, UPCs, company roles, images, the official recall URL, and data-quality notes. Zero matches return an empty result with `effectiveQuery` and guidance on which criterion to relax. Errors include `missing_criteria`, `invalid_date_range`, `upstream_rejected`, and `upstream_error`.
-- Search and detail keep each product’s `type` and `category_id` with its `name` and `units_recalled`. Each classification field appears only when CPSC supplies it. Category IDs are strings. Recall `95129` has a classification even though the product name and quantity are blank. UPCs apply to the recall as a whole.
-- `limit` defaults to 20 and serves up to 500 search records. While `has_more` is true, advance `offset` by the number returned. If the cap ends a page early, the notice gives the next offset.
+- Set `notice_type` to `"recall"` (default) for formal recalls — merging the primary recall feed with CPSC's supplemental recall listing for missing notices and reporting `warnings_found` for matching stop-use warnings — or `"warning"` to search CPSC stop-use product safety warnings (carrying `warning_number`, `superseded_by_recall` when later converted into a formal recall, and `listing_date`).
+- Combine one or more criteria with AND: `title_search`, `product_name`, `manufacturer`, `importer`, `distributor`, `retailer`, `description_search`, `remedy`, `remedy_option` (recalls only), `hazard_search` (alias `hazard` — matches hazard descriptions, product names, remedy instructions, and recall titles), `injury_search`, `manufacturer_country` (whole-word per-entry match with US aliases folded to `"United States"`), `upc` (full barcode or 6+ trailing digits), `date_start`/`date_end`, and `updated_start`/`updated_end` (recalls only).
+- Text filters match every word in any order as a case-insensitive substring with no stemming, normalizing accents, apostrophes, trademark/copyright marks, dashes, surrounding quotes, and standalone `&`↔`and` (inch marks like `10"` stay intact; omitting a mid-word apostrophe such as `"ONeill"` can still miss). Pass `include: ["description"]` to return full descriptions on each row and/or `include: ["counts"]` for pre-paging totals by year, canonical remedy option, and country.
+- Results include issue dates, `last_updated` (primary recall feed rows), hazards, injury narratives, remedies, products (with optional `type` and `category_id`, e.g. recall `95129`), recall-level UPCs, company roles, `manufacturer_countries`, images, official notice URLs (`cpsc_url` and/or server-derived `cpsc_url_corrected`), and `data_quality_notes`. Zero matches return an empty result with `effectiveQuery` and relaxation guidance. Errors: `unsupported_warning_filter`, `missing_criteria`, `invalid_date_range`, `upstream_rejected`, `upstream_error`.
+- `limit` defaults to 20 and serves up to 500 records per page. While `has_more` is true, advance `offset` by the number returned; pages cut short at the cap include a notice with the next offset.
 
 ---
 
 ### `cpsc_get_recall` <sub>tool</sub>
 
-- Pass a recall number from CPSC’s website (`25-036`) or the API (`25036`). Surrounding whitespace and uppercase letter suffixes are accepted by default. The lookup returns the exact canonical number, including any lowercase suffix.
-- Returns the complete record — nullable `description` (where model numbers usually live), hazards, remedy options and instructions, every product variant, UPCs, injury narrative, company names by role, country of manufacture, images, coordinated-agency recall URLs, and `data_quality_notes`
-- Failures: `not_found` (resolve a number through `cpsc_search_recalls` or `cpsc_get_recent`; for the bare base of a lettered family such as `01160`, the hint names the separate lettered recalls `01160a`, `01160b`, `01160c`), `upstream_rejected` (not retryable), `upstream_error` (retryable)
+- Pass a recall number (`25-036` or `25036`) with `notice_type: "recall"` (default), or a 5-digit stop-use warning number (`27-155` or `27155`) with `notice_type: "warning"`. Surrounding whitespace, hyphens, and uppercase letter suffixes are accepted by default. Lookups match the exact canonical number, falling back to CPSC's supplemental recall listing when a recall is absent from the primary feed.
+- Returns the complete record — `notice_type`, `recall_number` or `warning_number`, `superseded_by_recall` and `listing_date` (on warnings), nullable `description` (where model numbers usually live), hazards, remedy options/instructions or consumer action, every product variant, UPCs, injury narrative, company names by role, `manufacturer_countries`, images, coordinated-agency recall URLs, and `data_quality_notes`.
+- Failures: `not_found` (names separate lettered siblings for a bare base such as `01160`, and includes a cross-type hint when the requested number exists under the other `notice_type`), `upstream_rejected` (not retryable), `upstream_error` (retryable).
 
 ---
 
 ### `cpsc_get_recent` <sub>tool</sub>
 
-- `days` counts UTC calendar dates including today (1–365, default 30). With `days: 1`, both dates in `period` are today. `limit` defaults to 20 and serves up to 1,000 recent recalls. Use `offset` to continue within the same window. For older recalls, use the search tool’s date bounds.
-- Each row includes the recall number, date, title, hazards, remedy types, product names, `cpsc_url`, and `data_quality_notes`. Open the full record with `cpsc_get_recall`. Empty windows, exhausted offsets, and pages cut short at the count cap carry a notice. Upstream failures use `upstream_rejected` or `upstream_error`.
+- `days` counts UTC calendar dates including today (1–365, default 30). Defaults to `notice_type: "recall"` (merging supplemental missing recalls and reporting `warnings_found` for the same window); pass `notice_type: "warning"` to list recent stop-use warnings (with `listing_date` and `superseded_by_recall`). `limit` defaults to 20 and serves up to 1,000 notices per page, with `offset` paging.
+- Each row includes `notice_type`, `recall_number` or `warning_number`, date, title, hazards, `remedy_options` (recalls only), product names, notice URL fields, and `data_quality_notes`. Open the full record with `cpsc_get_recall`. Upstream failures use `upstream_rejected` or `upstream_error`.
+
+---
+
+### `cpsc_search_penalties` <sub>tool</sub>
+
+- Search CPSC civil and criminal enforcement penalties (FY 1977 to present) by `company`, `product` (matches product categories and release titles), `penalty_type` (`"civil"` or `"criminal"`), and `date_start`/`date_end`, or call with no filters to browse the latest actions.
+- Records are deduplicated and ordered newest-first (dated penalties by `penalty_date` descending, then undated historical entries by `fiscal_year` descending). Setting `date_start` or `date_end` excludes undated historical entries carrying only a `fiscal_year`.
+- Each row carries `company`, `penalty_type`, `fiscal_year`, nullable `fine_usd`, `product_categories`, and optional `penalty_date`, `statute`, `release_title`, and `release_url`. `limit` defaults to 20 and serves up to 500 penalties per page with `offset` paging. Errors: `invalid_date_range`, `upstream_rejected`, `upstream_error`.
+
+---
+
+### `cpsc_search_reports` <sub>tool</sub>
+
+- Search unverified public consumer product incident reports published on SaferProducts.gov by required `query`, optional publication-date bounds (`date_start`, `date_end`), and optional primary victim `severity` (`"Injury"` matches every `"Injury - ..."` category, or choose one exact category such as `"Death"` or `"Incident, No Injury"`).
+- Returns reports sorted newest-first by `publication_date`, along with pre-paging `counts_by_severity` and `counts_by_year`, and the mandatory 16 CFR 1102.42 accuracy `disclaimer` (report counts are not an injury rate, recall, or proof of a product defect). Unverified submitter and company narratives render as blockquotes; location PII, serial numbers, and victim sex are excluded.
+- `limit` defaults to 20 and serves up to 200 reports per page with `offset` paging. Errors: `invalid_date_range`, `upstream_blocked` (HTTP 403, not retryable), `upstream_error` (retryable).
 
 ---
 
 ### `cpsc-recalls-guide` <sub>skill</sub>
 
-- Helps an agent check whether a specific product, model, serial, or UPC was recalled, sweep a brand's or retailer's recall history, monitor new or republished recalls for a hazard, and decide whether a product is CPSC's at all
+- Guides an agent checking whether a specific product, model, serial, or UPC has a recall, stop-use warning, or public incident report, sweeping a brand's or retailer's safety and penalty history, monitoring new or republished notices, and applying CPSC jurisdiction and verification gates
 - Served over MCP as the resource `skill://cpsc-recalls-guide/SKILL.md` under the template `skill://{+path}`; also ships in `skills/` for plugin installs and the `.mcpb` bundle
 
 ## Features
@@ -85,18 +103,19 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 CPSC-specific:
 
-- Full client for the CPSC saferproducts.gov public recalls API — search, single-recall detail, and a recent-recalls feed
-- Text filters run before paging. `hazard_search` (alias `hazard`) covers hazard text, product names, and remedy instructions. `injury_search` searches what CPSC says was reported, including explicit denials of injury.
-- Handles 5-digit recall numbers and the lettered numbers some 1998–2001 records carry, matching the requested number exactly
-- One 50-second budget per call covers every CPSC attempt and retry, so a stalled request ends as a retryable `upstream_error` before an MCP client's default 60-second timeout
-- Jurisdiction boundary documented in every response — names the drug-packaging, vehicle, tire, and gun-safe products CPSC does recall, and the agencies that own the rest
+- Covers four CPSC data surfaces — formal recalls (primary `saferproducts.gov` feed plus CPSC's supplemental recall CSV listing for missing recalls), stop-use product safety warnings (with warning→recall `superseded_by_recall` cross-links), civil and criminal enforcement penalties, and SaferProducts.gov public incident reports
+- Conditional `If-Modified-Since` (HTTP 304) CSV caching with non-blocking cold starts and clean shutdown teardown, plus bounded in-process caches for penalties (15 min) and per-query incident reports (10 min)
+- Text filters run before paging with accent, apostrophe, dash, quote, and `&`↔`and` normalization. `hazard_search` (alias `hazard`) covers hazard descriptions, product names, remedy instructions, and recall titles; `manufacturer_country` matches whole words with US alias folding; `include` adds full descriptions and pre-paging counts.
+- Handles 5-digit recall and warning numbers plus 1998–2001 lettered recall numbers, matching the requested number exactly and keeping recall and warning namespaces distinct
+- Bounded per-call deadlines (45–50 s) cover upstream attempts and retries so stalled requests surface as classified errors before an MCP client's default 60-second timeout
+- Jurisdiction boundary documented in every response — names the drug-packaging, vehicle, tire, and gun-safe products CPSC covers, and the agencies that own the rest
 
 Agent-friendly output:
 
-- Provenance on every response — `source_note`, `cpsc_url`, and `(CPSC source text)` blockquote labels distinguish relayed CPSC narrative from the server's own guidance
-- Plain text on both surfaces — the HTML markup and character codes CPSC stores in some records (`&amp;`, `<br>`, stray table tags) are converted to plain text before matching and output, and `content[]` escapes Markdown so model and serial numbers such as `1HFVE05**K4000003` keep every character; coordinated recalls render as links and product images render inline with their captions
-- `total_found`, `offset`, `has_more`, and `truncated` describe each search or recent page. If an oversized limit reaches the per-tool cap with matches left, the notice gives the next offset.
-- `data_quality_notes` flags gaps such as missing hazard text or product entries and malformed notice links. All three tools retain the original `cpsc_url`. If fixing the scheme prefix alone yields an HTTPS link on `www.cpsc.gov` or `cpsc.gov`, use the server’s `cpsc_url_corrected` to check the notice. Otherwise, look up the recall number on CPSC’s site when the URL is flagged.
+- Provenance on every response — `source_note`, `cpsc_url` / `cpsc_url_corrected`, `(CPSC source text)` / `(unverified submitter text)` blockquote labels, and the 16 CFR 1102.42 `disclaimer` on incident reports distinguish relayed source text from server guidance
+- Plain text on both surfaces — HTML markup and character codes in CPSC records (`&amp;`, `<br>`, stray table tags) are converted to plain text before matching and output, and `content[]` escapes Markdown so model and serial numbers such as `1HFVE05**K4000003` keep every character; coordinated recalls render as links and product images render inline with their captions
+- `total_found`, `offset`, `has_more`, and `truncated` describe every paged tool response. If an oversized limit reaches the per-tool cap with matches left, the notice gives the next offset.
+- `data_quality_notes` flags gaps such as missing descriptions, hazard text, or product entries, malformed notice links, unnumbered warnings, and supplemental listing provenance. Primary recall rows keep the original `cpsc_url`; malformed links with a repairable scheme and listing-sourced recalls or warnings carry a server-derived `cpsc_url_corrected` labeled for verification.
 - Jurisdiction note (`cpsc_jurisdiction`) on every response — lets agents route callers to the correct agency (FDA, NHTSA, USCG, EPA, ATF) when a product is out of scope
 
 ## Getting started
@@ -126,7 +145,7 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-No API key is required — the CPSC public recalls API is freely accessible. For Docker or a source build, see [Running the server](#running-the-server).
+No API key is required — CPSC's public recall, warning, penalty, and SaferProducts.gov endpoints are freely accessible. For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
@@ -135,8 +154,8 @@ All configuration is validated at startup via Zod schemas. Key environment varia
 | Variable | Description | Default |
 |:---|:---|:---|
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http` | `stdio` |
-| `CPSC_CLAMP_LIMITS` | Serve up to the per-tool cap when a larger limit is requested. Set `false` to advertise and enforce the cap as a strict maximum. | `true` |
-| `CPSC_NORMALIZE_RECALL_NUMBERS` | Accept printed recall numbers. Set `false` to require five digits and an optional lowercase suffix. | `true` |
+| `CPSC_CLAMP_LIMITS` | Serve up to the per-tool cap when a larger limit is requested (500 for search recalls or penalties, 1,000 for recent recalls or warnings, 200 for incident reports). Set `false` to advertise and enforce each cap as a strict maximum. | `true` |
+| `CPSC_NORMALIZE_RECALL_NUMBERS` | Accept printed recall and warning numbers (optional hyphen, whitespace, uppercase suffix). Set `false` to require five digits and an optional lowercase suffix. | `true` |
 | `MCP_HTTP_PORT` | HTTP server port | `3010` |
 | `MCP_HTTP_HOST` | HTTP server host | `127.0.0.1` |
 | `MCP_HTTP_ENDPOINT_PATH` | HTTP endpoint path. Startup adds a missing leading `/` and rejects URLs, query strings, fragments, and route patterns. | `/mcp` |
@@ -166,7 +185,7 @@ Reports identify the installation by a keyed hash of a random ID. They never inc
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+). No API key is needed.
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+). No API key is needed.
 
 - **Clone and install:**
 
@@ -216,10 +235,12 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 
 | Directory | Purpose |
 |:---|:---|
-| `src/index.ts` | `createApp()` entry point — registers tools, serves the published skill from `skills/`, and inits the CPSC service |
+| `src/index.ts` | `createApp()` entry point — registers all five tools, serves the published skill from `skills/`, initializes the four CPSC services, and wires `teardown()` |
 | `skills/` | `cpsc-recalls-guide/SKILL.md`, the published agent skill |
-| `src/mcp-server/tools` | Tool definitions, count-based paging, product classifications, notice links and Markdown escaping |
-| `src/services/cpsc-recall` | CPSC recall service — API client, types, and `normalize-text.ts`, which converts CPSC's HTML markup and character codes to plain text |
+| `src/mcp-server/tools` | Tool definitions, count-based paging, text/country normalization, product classifications, notice links, UPC matching, and Markdown escaping |
+| `src/services/cpsc-recall` | Primary CPSC Recall API client, shared conditional CSV listing service (missing recalls, stop-use warnings, cross-links), RFC-4180 CSV parser, HTML text normalizer, and remedy options |
+| `src/services/cpsc-penalty` | CPSC civil and criminal enforcement penalty client, deduplicator, and bounded cache |
+| `src/services/cpsc-reports` | SaferProducts.gov 3-step session CSV export client, mixed-width parser, and bounded per-query cache |
 
 ## Development guide
 

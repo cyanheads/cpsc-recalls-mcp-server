@@ -3,7 +3,7 @@
   "name": "cpsc-recalls-mcp-server",
   "version": "0.3.3",
   "license": "Apache-2.0",
-  "description": "Search and retrieve US consumer product recalls from the CPSC (Consumer Product Safety Commission) via MCP. STDIO or Streamable HTTP.",
+  "description": "Search and retrieve US consumer product recalls, stop-use safety warnings, enforcement penalties, and SaferProducts.gov incident reports from the CPSC via MCP. STDIO or Streamable HTTP.",
   "author": { "name": "cyanheads" },
   "server": {
     "type": "node",
@@ -29,13 +29,13 @@
     "CPSC_CLAMP_LIMITS": {
       "type": "boolean",
       "title": "Clamp page limits",
-      "description": "Accept a larger limit and serve up to 500 search or 1,000 recent recalls per page.",
+      "description": "Accept a larger limit and serve up to 500 search recalls or penalties, 1,000 recent notices, or 200 incident reports per page.",
       "default": true
     },
     "CPSC_NORMALIZE_RECALL_NUMBERS": {
       "type": "boolean",
       "title": "Accept printed recall numbers",
-      "description": "Accept the optional hyphen from CPSC recall pages, surrounding whitespace, and uppercase suffixes.",
+      "description": "Accept the optional hyphen from CPSC recall and warning pages, surrounding whitespace, and uppercase suffixes.",
       "default": true
     }
   }
