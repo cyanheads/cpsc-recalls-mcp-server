@@ -54,6 +54,7 @@ function recall(recallNumber: string, fields: Partial<RawRecall> = {}): RawRecal
 describe('classified remedy, barcode, and incident searches', () => {
   const fetchCpsc = vi.fn<typeof fetch>();
   const mockGetMissingRecallsForList = vi.fn();
+  const mockGetNoRemedyOverrides = vi.fn();
   const mockGetWarningsForRecallCount = vi.fn();
   const mockGetWarnings = vi.fn();
   const markdown = new MarkdownIt('commonmark');
@@ -63,6 +64,9 @@ describe('classified remedy, barcode, and incident searches', () => {
     vi.stubGlobal('fetch', fetchCpsc);
     initCpscRecallService();
     mockGetMissingRecallsForList.mockReset().mockResolvedValue({ recalls: [] });
+    mockGetNoRemedyOverrides
+      .mockReset()
+      .mockResolvedValue({ overrides: new Map(), unavailable: false });
     mockGetWarningsForRecallCount.mockReset().mockResolvedValue({
       warnings: [],
       unavailable: false,
@@ -73,6 +77,7 @@ describe('classified remedy, barcode, and incident searches', () => {
     });
     vi.mocked(getCpscListingService).mockReturnValue({
       getMissingRecallsForList: mockGetMissingRecallsForList,
+      getNoRemedyOverrides: mockGetNoRemedyOverrides,
       getWarningsForRecallCount: mockGetWarningsForRecallCount,
       getWarnings: mockGetWarnings,
     } as never);
@@ -1203,6 +1208,156 @@ describe('classified remedy, barcode, and incident searches', () => {
         recalls: [{ recall_number: '26439', notice_type: 'recall' }],
         notice: expect.stringContaining('1 CPSC stop-use warning also matched'),
       });
+    });
+  });
+
+  describe('hyphenated word matching and query wiring (#64 / #59)', () => {
+    const spacedBedRail = recall('26501', {
+      RecallDate: '2026-06-01T00:00:00',
+      Title: 'ACME Recalls Adult Bed Rail Due to Entrapment Hazard',
+      Products: [
+        {
+          Name: 'Portable Bed Rail',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: '5,000',
+        },
+      ],
+      Retailers: [{ Name: 'Amazon.com', CompanyID: '' }],
+      ManufacturerCountries: [{ Country: 'China' }],
+      RemedyOptions: [{ Option: 'Refund' }],
+    });
+    const joinedBedRail = recall('26502', {
+      RecallDate: '2026-05-01T00:00:00',
+      Title: 'CozyCare Bedrail Recall',
+      Products: [
+        {
+          Name: 'CozyCare Bedrail',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: '1,000',
+        },
+      ],
+      Retailers: [{ Name: 'Target', CompanyID: '' }],
+      ManufacturerCountries: [{ Country: 'Vietnam' }],
+      RemedyOptions: [{ Option: 'Replace' }],
+    });
+    const separatedWords = recall('94088', {
+      RecallDate: '2026-04-01T00:00:00',
+      Title: 'Bunk Bed With Guard Rail Recall',
+      Products: [],
+      Retailers: [{ Name: 'Amazon.com', CompanyID: '' }],
+    });
+    const bedRailWarning: SafetyWarning = {
+      warningNumber: '27180',
+      warningDate: '2026-08-01',
+      title: 'CPSC Warns Consumers to Stop Using Safety Bed Rail',
+      description: 'Entrapment hazard.',
+      hazards: ['Entrapment hazard.'],
+      consumerAction: 'Stop using immediately.',
+      injuries: '',
+      products: [
+        {
+          Name: 'Adult Bed Rail',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: '',
+        },
+      ],
+      manufacturers: [],
+      importers: [],
+      retailers: ['Amazon.com'],
+      distributors: [],
+      manufacturerCountries: ['China'],
+      cpscUrlCorrected:
+        'https://www.cpsc.gov/Warnings/2026/CPSC-Warns-Consumers-to-Stop-Using-Safety-Bed-Rail',
+    };
+
+    it.each(['bed-rail', 'bed–rail'])(
+      'matches spaced and joined forms with %s across recalls, warnings_found, and warning search while excluding separated words',
+      async (term) => {
+        mockGetWarningsForRecallCount.mockResolvedValueOnce({
+          warnings: [bedRailWarning],
+          unavailable: false,
+        });
+        const recallResult = await search(
+          { title_search: term, date_start: '2026-01-01', date_end: '2026-12-31' },
+          spacedBedRail,
+          joinedBedRail,
+          separatedWords,
+        );
+        expect(recallResult.structuredContent).toMatchObject({
+          total_found: 2,
+          warnings_found: 1,
+          recalls: [{ recall_number: '26501' }, { recall_number: '26502' }],
+        });
+
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [bedRailWarning],
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+        const warningResult = await runToolContract(cpscSearchRecalls, {
+          notice_type: 'warning',
+          title_search: term,
+          date_start: '2026-01-01',
+          date_end: '2026-12-31',
+        });
+        expect(warningResult.structuredContent).toMatchObject({
+          total_found: 1,
+          recalls: [{ warning_number: '27180' }],
+        });
+      },
+    );
+
+    it('combines query with hyphenated words and other filters (country, remedy_option, date bounds)', async () => {
+      const result = await search(
+        {
+          query: 'Amazon bed-rail',
+          manufacturer_country: 'China',
+          remedy_option: 'Refund',
+          date_start: '2026-01-01',
+        },
+        spacedBedRail,
+        joinedBedRail,
+        separatedWords,
+      );
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery:
+          'query="Amazon bed-rail" AND manufacturer_country="China" AND remedy_option="Refund" AND date_start=2026-01-01',
+        recalls: [{ recall_number: '26501' }],
+      });
+    });
+
+    it('documents query recommendation, all six query fields, and hyphenated word matching without provider-mechanics wording', () => {
+      const props = z.toJSONSchema(cpscSearchRecalls.input).properties as Record<
+        string,
+        { description?: string }
+      >;
+      const queryDesc = props.query?.description ?? '';
+      for (const expected of [
+        'title',
+        'product names',
+        'manufacturer',
+        'importer',
+        'retailer',
+        'distributor',
+        'every word',
+        'case-insensitive substring',
+        'no stemming',
+      ]) {
+        expect(queryDesc).toContain(expected);
+      }
+      expect(cpscSearchRecalls.description).toContain('Start with query');
+      expect(cpscSearchRecalls.description).toContain('hyphenated words');
+      expect(cpscSearchRecalls.description).toContain('spaced or joined');
     });
   });
 });

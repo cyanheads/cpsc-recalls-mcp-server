@@ -18,6 +18,7 @@ import { cpscGetRecent } from '@/mcp-server/tools/definitions/cpsc-get-recent.to
 import { cpscSearchPenalties } from '@/mcp-server/tools/definitions/cpsc-search-penalties.tool.js';
 import { cpscSearchRecalls } from '@/mcp-server/tools/definitions/cpsc-search-recalls.tool.js';
 import { cpscSearchReports } from '@/mcp-server/tools/definitions/cpsc-search-reports.tool.js';
+import { cpscSearchViolations } from '@/mcp-server/tools/definitions/cpsc-search-violations.tool.js';
 
 vi.mock('@/services/cpsc-recall/cpsc-recall-service.js', () => ({
   getCpscRecallService: vi.fn(),
@@ -45,10 +46,17 @@ vi.mock('@/services/cpsc-reports/cpsc-reports-service.js', () => ({
   initCpscReportsService: vi.fn(),
 }));
 
+vi.mock('@/services/cpsc-violations/cpsc-violations-service.js', () => ({
+  getCpscViolationsService: vi.fn(),
+  initCpscViolationsService: vi.fn(),
+  shutdownCpscViolationsService: vi.fn(),
+}));
+
 import { getCpscPenaltyService } from '@/services/cpsc-penalty/cpsc-penalty-service.js';
 import { getCpscListingService } from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
 import { getCpscReportsService } from '@/services/cpsc-reports/cpsc-reports-service.js';
+import { getCpscViolationsService } from '@/services/cpsc-violations/cpsc-violations-service.js';
 
 const tools = [
   cpscSearchRecalls,
@@ -56,6 +64,7 @@ const tools = [
   cpscGetRecent,
   cpscSearchPenalties,
   cpscSearchReports,
+  cpscSearchViolations,
 ] as const;
 
 const sourceOf = (relative: string) =>
@@ -67,6 +76,7 @@ const SOURCE_FILES = [
   'mcp-server/tools/definitions/cpsc-get-recent.tool.ts',
   'mcp-server/tools/definitions/cpsc-search-penalties.tool.ts',
   'mcp-server/tools/definitions/cpsc-search-reports.tool.ts',
+  'mcp-server/tools/definitions/cpsc-search-violations.tool.ts',
   'index.ts',
 ];
 
@@ -132,6 +142,7 @@ describe('advertised text', () => {
         'cpsc_get_recent',
         'cpsc_search_penalties',
         'cpsc_search_reports',
+        'cpsc_search_violations',
       ]),
     );
     expect(advertisedStrings().length).toBeGreaterThan(120);
@@ -167,6 +178,7 @@ describe('advertised text', () => {
     expect(instructions).toContain('cpsc_get_recall');
     expect(instructions).toContain('cpsc_search_penalties');
     expect(instructions).toContain('cpsc_search_reports');
+    expect(instructions).toContain('cpsc_search_violations');
     expect(instructions).toContain('CPSC jurisdiction');
   });
 
@@ -178,6 +190,7 @@ describe('advertised text', () => {
 
     /** The recall field(s) each text filter matches, as its description names them. */
     const fieldNamed: Record<string, string[]> = {
+      query: ['title', 'product names', 'manufacturer', 'importer', 'retailer', 'distributor'],
       product_name: ['product names'],
       manufacturer: ['manufacturer names'],
       retailer: ['retailer'],
@@ -225,6 +238,7 @@ describe('advertised text', () => {
         [cpscGetRecent, 1_000, 'recalls'],
         [cpscSearchPenalties, 500, 'penalties'],
         [cpscSearchReports, 200, 'reports'],
+        [cpscSearchViolations, 500, 'violation rows'],
       ] as const) {
         const limit = (
           z.toJSONSchema(def.input).properties as Record<string, { description: string }>
@@ -244,6 +258,7 @@ describe('advertised text', () => {
         [cpscGetRecent, 'recalls'],
         [cpscSearchPenalties, 'penalties'],
         [cpscSearchReports, 'reports'],
+        [cpscSearchViolations, 'violation rows'],
       ] as const) {
         const offset = (
           z.toJSONSchema(def.input).properties as Record<string, { description: string }>
@@ -300,6 +315,9 @@ describe('advertised text', () => {
       vi.mocked(getCpscListingService).mockReturnValue({
         getMissingRecallsForList: vi.fn().mockResolvedValue({ recalls: [] }),
         lookupMissingRecall: vi.fn().mockResolvedValue(null),
+        lookupListingRecall: vi.fn().mockResolvedValue({ kind: 'none' }),
+        getNoRemedyOverrides: vi.fn().mockResolvedValue({ unavailable: false }),
+        getNoRemedyOverrideForRecall: vi.fn().mockResolvedValue({ unavailable: false }),
         getWarnings: vi.fn().mockResolvedValue({ warnings: [], crossLinksUnavailable: false }),
         getWarningsForRecallCount: vi.fn().mockResolvedValue({ warnings: [], unavailable: false }),
         lookupWarningByNumber: vi
@@ -337,6 +355,28 @@ describe('advertised text', () => {
           },
         ]),
       } as never);
+      vi.mocked(getCpscViolationsService).mockReturnValue({
+        getSnapshot: vi.fn().mockResolvedValue({
+          violations: [
+            {
+              nov_date: '2026-07',
+              product: 'ATV',
+              model: 'CT125-8',
+              violation: 'General Certificate of Conformity',
+              citation: '16 C.F.R. § 1110.11',
+              requested_action: 'Seize',
+              requested_action_normalized: 'seize',
+              firm: 'RICKY POWER SPORTS LLC',
+              country: 'CHINA',
+              data_quality_notes: [],
+            },
+          ],
+          sourceUpdated: '2026-12-01',
+          dataThrough: '2026-08',
+          sourceUrl: 'https://www.cpsc.gov/s3fs-public/CPSC-NOV-DATA-2026-11-25-v2.xlsx',
+        }),
+        shutdown: vi.fn().mockResolvedValue(undefined),
+      } as never);
     });
 
     const wire = async () => {
@@ -346,6 +386,7 @@ describe('advertised text', () => {
         runToolContract(cpscGetRecent, { days: 7 }),
         runToolContract(cpscSearchPenalties, { company: 'ACME' }),
         runToolContract(cpscSearchReports, { query: 'widget' }),
+        runToolContract(cpscSearchViolations, { product: 'ATV' }),
       ]);
       return results.map((result) => ({
         jurisdiction: (result.structuredContent as { cpsc_jurisdiction: string }).cpsc_jurisdiction,
@@ -354,15 +395,16 @@ describe('advertised text', () => {
     };
 
     it('renders the same "CPSC jurisdiction:" line on every tool, matching structuredContent', async () => {
-      const [search, recall, recent, penalties, reports] = await wire();
+      const [search, recall, recent, penalties, reports, violations] = await wire();
 
-      for (const surface of [search, recall, recent, penalties, reports]) {
+      for (const surface of [search, recall, recent, penalties, reports, violations]) {
         expect(surface?.text).toContain(`CPSC jurisdiction: ${surface?.jurisdiction}`);
         expect(surface?.text).not.toContain('CPSC covers: CPSC covers');
       }
       expect(recent?.jurisdiction).toBe(recall?.jurisdiction);
       expect(penalties?.jurisdiction).toBe(recall?.jurisdiction);
       expect(reports?.jurisdiction).toBe(recall?.jurisdiction);
+      expect(violations?.jurisdiction).toBe(recall?.jurisdiction);
       expect(search?.jurisdiction).toBe(
         `${recall?.jurisdiction} Search here before routing a product near one of those lines to another agency.`,
       );

@@ -7,7 +7,7 @@ import { type HandlerContext, type ReasonOf, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import MarkdownIt from 'markdown-it';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   cpscSearchRecalls,
   createCpscSearchRecalls,
@@ -107,6 +107,8 @@ vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async () => {
 import {
   getCpscListingService,
   type ListingRecall,
+  type NoRemedyOverride,
+  normalizeNoticeTitleForDedup,
   type SafetyWarning,
 } from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
@@ -146,6 +148,7 @@ describe('cpsc_search_recalls', () => {
   let ctx: SearchRecallsContext;
   const mockSearch = vi.fn();
   const mockGetMissingRecallsForList = vi.fn();
+  const mockGetNoRemedyOverrides = vi.fn();
   const mockGetWarningsForRecallCount = vi.fn();
   const mockGetWarnings = vi.fn();
 
@@ -154,6 +157,9 @@ describe('cpsc_search_recalls', () => {
     vi.mocked(getCpscRecallService).mockReturnValue({ search: mockSearch } as never);
     mockSearch.mockReset();
     mockGetMissingRecallsForList.mockReset().mockResolvedValue({ recalls: [] });
+    mockGetNoRemedyOverrides
+      .mockReset()
+      .mockResolvedValue({ overrides: new Map(), unavailable: false });
     mockGetWarningsForRecallCount.mockReset().mockResolvedValue({
       warnings: [],
       unavailable: false,
@@ -164,6 +170,7 @@ describe('cpsc_search_recalls', () => {
     });
     vi.mocked(getCpscListingService).mockReturnValue({
       getMissingRecallsForList: mockGetMissingRecallsForList,
+      getNoRemedyOverrides: mockGetNoRemedyOverrides,
       getWarningsForRecallCount: mockGetWarningsForRecallCount,
       getWarnings: mockGetWarnings,
     } as never);
@@ -583,10 +590,74 @@ describe('cpsc_search_recalls', () => {
       });
     });
 
-    it('maps updated_start and updated_end to the LastPublishDate range', async () => {
+    it('maps updated_start and updated_end to the LastPublishDate range with end-of-day timestamp', async () => {
       expect(await paramsFor({ updated_start: '2026-07-01', updated_end: '2026-07-10' })).toEqual({
         LastPublishDateStart: '2026-07-01',
-        LastPublishDateEnd: '2026-07-10',
+        LastPublishDateEnd: '2026-07-10T23:59:59.997',
+      });
+    });
+
+    it('maps updated_end alone to T23:59:59.997 without LastPublishDateStart while echoing bare date in effectiveQuery (#61)', async () => {
+      mockSearch.mockResolvedValueOnce([
+        makeRaw({
+          RecallNumber: '16268',
+          RecallDate: '2016-09-21T00:00:00',
+          LastPublishDate: '2016-09-21T14:31:27.433',
+          Title: 'Non-Midnight Updated Recall',
+        }),
+      ]);
+      const result = await runToolContract(cpscSearchRecalls, { updated_end: '2016-09-21' });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearch).toHaveBeenCalledWith(
+        { LastPublishDateEnd: '2016-09-21T23:59:59.997' },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery: 'updated_end=2016-09-21',
+        recalls: [{ recall_number: '16268', last_updated: '2016-09-21' }],
+      });
+    });
+
+    it('returns both non-midnight and midnight LastPublishDate recalls on single-day updated bounds (#61)', async () => {
+      mockSearch.mockResolvedValueOnce([
+        makeRaw({
+          RecallNumber: '16268',
+          RecallDate: '2016-09-21T00:00:00',
+          LastPublishDate: '2016-09-21T14:31:27.433',
+        }),
+      ]);
+      const nonMidnight = await runToolContract(cpscSearchRecalls, {
+        updated_start: '2016-09-21',
+        updated_end: '2016-09-21',
+      });
+      expect(mockSearch).toHaveBeenLastCalledWith(
+        {
+          LastPublishDateStart: '2016-09-21',
+          LastPublishDateEnd: '2016-09-21T23:59:59.997',
+        },
+        expect.anything(),
+      );
+      expect(nonMidnight.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery: 'updated_start=2016-09-21 AND updated_end=2016-09-21',
+        recalls: [{ recall_number: '16268', last_updated: '2016-09-21' }],
+      });
+
+      mockSearch.mockResolvedValueOnce([
+        makeRaw({
+          RecallNumber: '27137',
+          RecallDate: '2026-12-17T00:00:00',
+          LastPublishDate: '2026-12-17T00:00:00',
+        }),
+      ]);
+      const midnight = await runToolContract(cpscSearchRecalls, {
+        updated_start: '2026-12-17',
+        updated_end: '2026-12-17',
+      });
+      expect(midnight.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '27137', last_updated: '2026-12-17' }],
       });
     });
 
@@ -1166,6 +1237,7 @@ describe('cpsc_search_recalls', () => {
 
   describe('text filter length', () => {
     const TEXT_FILTERS = [
+      'query',
       'product_name',
       'manufacturer',
       'retailer',
@@ -1686,7 +1758,7 @@ describe('cpsc_search_recalls', () => {
       mockSearch.mockClear();
       const longInjury = await upstreamParamsFor({ injury_search: 'a'.repeat(300) });
       const encodedInjury = new URLSearchParams({ w: longInjury.Injury! }).toString().length - 2;
-      expect(encodedInjury).toBeLessThanOrEqual(180);
+      expect(encodedInjury).toBeLessThanOrEqual(160);
       expect(longInjury.Injury!.match(/\[/g)?.length).toBe(longInjury.Injury!.match(/\]/g)?.length);
     });
   });
@@ -2904,6 +2976,7 @@ describe('cpsc_search_recalls', () => {
         total_found: 1,
         warnings_found: 7,
         listing_date: '2026-12-26',
+        warnings_listing_date: '2026-12-21',
         truncated: false,
         offset: 0,
         has_more: false,
@@ -2927,10 +3000,797 @@ describe('cpsc_search_recalls', () => {
         'SENTINEL_NOTE',
         'Stop-use warnings also matching: 7',
         'Warning listing updated: 2026-12-26',
+        'Warning listing updated: 2026-12-21',
         '**Notice type:** recall',
       ]) {
         expect(text).toContain(expected);
       }
+    });
+  });
+
+  describe('query multi-field input (#59)', () => {
+    const walmartHeater = makeRaw({
+      RecallNumber: '15071',
+      Title: 'Sunbeam Products Recalls Electric Heaters Due to Fire Hazard',
+      Description: 'Portable electric heater sold in white and black.',
+      Products: [
+        {
+          Name: 'Bionaire Space Heater',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: 'About 10,000',
+        },
+      ],
+      Manufacturers: [{ Name: 'Sunbeam Products', CompanyID: '' }],
+      Retailers: [{ Name: 'Walmart stores nationwide', CompanyID: '' }],
+      Importers: [],
+      Distributors: [],
+    });
+
+    const importerRecall = makeRaw({
+      RecallNumber: '25101',
+      Title: 'Folding Step Stool Recall',
+      Description: 'Sold online.',
+      Products: [
+        {
+          Name: 'Compact Ladder',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: '1,000',
+        },
+      ],
+      Manufacturers: [],
+      Retailers: [],
+      Importers: [{ Name: 'Home Depot Import Co.', CompanyID: '' }],
+      Distributors: [],
+    });
+
+    const distributorRecall = makeRaw({
+      RecallNumber: '25102',
+      Title: 'High Chair Recall Due to Fall Hazard',
+      Description: 'Plastic dining seat.',
+      Products: [],
+      Manufacturers: [],
+      Retailers: [],
+      Importers: [],
+      Distributors: [{ Name: 'Target Distribution Corp.', CompanyID: '' }],
+    });
+
+    const descriptionOnlyRecall = makeRaw({
+      RecallNumber: '25103',
+      Title: 'Generic Appliance Recall',
+      Description: 'Sold at Walmart as a portable space heater.',
+      Products: [
+        {
+          Name: 'Kitchen Fan',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: '500',
+        },
+      ],
+      Manufacturers: [{ Name: 'Other Corp', CompanyID: '' }],
+      Retailers: [{ Name: 'Local Hardware', CompanyID: '' }],
+    });
+
+    it('matches words across title, product names, and all four company roles while excluding description-only matches', async () => {
+      mockSearch.mockResolvedValueOnce([
+        walmartHeater,
+        importerRecall,
+        distributorRecall,
+        descriptionOnlyRecall,
+      ]);
+
+      const result = await runToolContract(cpscSearchRecalls, { query: 'Walmart space heater' });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearch).toHaveBeenCalledWith({ RecallDateStart: '1970-01-01' }, expect.anything());
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery: 'query="Walmart space heater"',
+        recalls: [{ recall_number: '15071' }],
+      });
+
+      mockSearch.mockResolvedValueOnce([walmartHeater, importerRecall, distributorRecall]);
+      const byImporter = await runToolContract(cpscSearchRecalls, { query: 'Home Depot ladder' });
+      expect(byImporter.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '25101' }],
+      });
+
+      mockSearch.mockResolvedValueOnce([walmartHeater, importerRecall, distributorRecall]);
+      const byDistributor = await runToolContract(cpscSearchRecalls, {
+        query: 'Target high chair',
+      });
+      expect(byDistributor.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '25102' }],
+      });
+    });
+
+    it('omits RecallDateStart floor when paired with an upstream-mapped filter and echoes query first in effectiveQuery', async () => {
+      mockSearch.mockResolvedValueOnce([walmartHeater]);
+      const result = await runToolContract(cpscSearchRecalls, {
+        query: '  Walmart   space heater ',
+        title_search: 'Electric',
+        date_start: '2015-01-01',
+        include: ['counts', 'description'],
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearch).toHaveBeenCalledWith(
+        {
+          RecallDateStart: '2015-01-01',
+          RecallTitle: '[eèéêë][lł][eèéêë][cç]tr[iìíîïıİ][cç]',
+        },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery:
+          'query="Walmart space heater" AND title_search="Electric" AND date_start=2015-01-01',
+        counts: { by_year: [{ year: '2025', recalls: 1 }] },
+        recalls: [
+          {
+            recall_number: '15071',
+            description: 'Portable electric heater sold in white and black.',
+          },
+        ],
+      });
+    });
+
+    it('works across listing recalls, warnings, warnings_found, and pre-hazard zeroMatchNotice counts', async () => {
+      const listingHit: ListingRecall = {
+        recallNumber: '26400',
+        recallDate: '2026-05-01',
+        title: 'Portable Bed Rail Recall',
+        description: 'Description text.',
+        hazards: ['Entrapment hazard.'],
+        remedyOptions: ['Refund'],
+        remedySummary: 'Stop using.',
+        injuries: '',
+        products: [
+          {
+            Name: 'Toddler Bed Rail',
+            Description: '',
+            Model: '',
+            Type: '',
+            CategoryID: '',
+            NumberOfUnits: '1,200',
+          },
+        ],
+        manufacturers: [],
+        importers: [],
+        retailers: ['Amazon.com'],
+        distributors: [],
+        manufacturerCountries: ['China'],
+        cpscUrlCorrected: 'https://www.cpsc.gov/Recalls/2026/Portable-Bed-Rail-Recall',
+        sourceNote: 'Sourced from CPSC recall listing.',
+      };
+      const warningHit: SafetyWarning = {
+        warningNumber: '27199',
+        warningDate: '2026-11-01',
+        title: 'CPSC Warns Consumers About Safety Guardrails',
+        description: 'Not matched in description.',
+        hazards: ['Entrapment hazard.'],
+        consumerAction: 'Stop using immediately.',
+        injuries: '',
+        products: [
+          {
+            Name: 'Infant Bed Rail',
+            Description: '',
+            Model: '',
+            Type: '',
+            CategoryID: '',
+            NumberOfUnits: '',
+          },
+        ],
+        manufacturers: [],
+        importers: [],
+        retailers: ['Amazon Marketplace'],
+        distributors: [],
+        manufacturerCountries: ['China'],
+        cpscUrlCorrected:
+          'https://www.cpsc.gov/Warnings/2027/CPSC-Warns-Consumers-About-Safety-Guardrails',
+      };
+
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({ recalls: [listingHit] });
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [warningHit],
+        unavailable: false,
+      });
+
+      const recallRes = await runToolContract(cpscSearchRecalls, {
+        query: 'Amazon bed rail',
+        hazard_search: 'electrocution',
+      });
+      expect(recallRes.structuredContent).toMatchObject({
+        total_found: 0,
+        warnings_found: 0,
+        notice: expect.stringContaining('1 recall matched before hazard_search'),
+      });
+
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({ recalls: [listingHit] });
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [warningHit],
+        unavailable: false,
+      });
+      const recallMatch = await runToolContract(cpscSearchRecalls, { query: 'Amazon bed rail' });
+      expect(recallMatch.structuredContent).toMatchObject({
+        total_found: 1,
+        warnings_found: 1,
+        recalls: [{ recall_number: '26400' }],
+      });
+
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [warningHit],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      const warningRes = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        query: 'Amazon bed rail',
+      });
+      expect(warningRes.structuredContent).toMatchObject({
+        total_found: 1,
+        effectiveQuery: 'notice_type="warning" AND query="Amazon bed rail"',
+        recalls: [{ warning_number: '27199', notice_type: 'warning' }],
+      });
+    });
+
+    it('validates blank, oversized, and punctuation-only query inputs and names query in missing_criteria', async () => {
+      const blankAlone = await runToolContract(cpscSearchRecalls, { query: '   ' });
+      expect(blankAlone.isError).toBe(true);
+      expect(blankAlone.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'missing_criteria',
+            recovery: { hint: expect.stringContaining('query') },
+          },
+        },
+      });
+      expect(mockSearch).not.toHaveBeenCalled();
+
+      mockSearch.mockResolvedValueOnce([walmartHeater]);
+      const blankWithFilter = await runToolContract(cpscSearchRecalls, {
+        query: '  ',
+        title_search: 'Sunbeam',
+      });
+      expect(blankWithFilter.isError).toBeFalsy();
+      expect(blankWithFilter.structuredContent).toMatchObject({
+        effectiveQuery: 'title_search="Sunbeam"',
+      });
+
+      for (const bad of ['""', '&', '®', 'a'.repeat(501)]) {
+        const invalid = await runToolContract(cpscSearchRecalls, { query: bad });
+        expect(invalid.isError).toBe(true);
+        expect(invalid.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+      }
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('withdrawn remedies override (#60)', () => {
+    const blendJetRaw = makeRaw({
+      RecallNumber: '24069',
+      RecallDate: '2023-12-28T00:00:00',
+      LastPublishDate: '2023-12-28T00:00:00',
+      Title:
+        'BlendJet Recalls 4.8 Million BlendJet 2 Portable Blenders Due to Fire and Laceration Hazards',
+      Remedies: [{ Name: 'Contact BlendJet for a free replacement base unit.' }],
+      RemedyOptions: [{ Option: 'Replace' }],
+    });
+    const blendJetOverride: NoRemedyOverride = {
+      recallNumber: '24069',
+      normalizedTitle: normalizeNoticeTitleForDedup(blendJetRaw.Title),
+      remedyOptions: ['Dispose', 'No Remedy Available'],
+      remedyText:
+        'The firm is *no longer* in business [details](https://example.com). Discard this product.',
+      listingDate: '2026-12-21',
+    };
+    const triangleRaw = makeRaw({
+      RecallNumber: '25157',
+      RecallDate: '2025-02-27T00:00:00',
+      LastPublishDate: '2025-02-27T00:00:00',
+      Title: 'Triangle Tube Recalls Prestige and Aerco Esteem Boilers',
+      Remedies: [{ Name: 'Contact Triangle Tube for a free boiler inspection and repair.' }],
+      RemedyOptions: [{ Option: 'Repair' }],
+    });
+    const triangleOverride: NoRemedyOverride = {
+      recallNumber: '25157',
+      normalizedTitle: normalizeNoticeTitleForDedup(triangleRaw.Title),
+      remedyOptions: ['No Remedy Available'],
+      remedyText: 'Triangle Tube is no longer in business.',
+      listingDate: '2026-12-21',
+    };
+    const overridesMap = new Map<string, NoRemedyOverride>([
+      ['24069', blendJetOverride],
+      ['25157', triangleOverride],
+    ]);
+
+    it('applies No Remedy Available overrides before counts, preserves primary fields, and Markdown-escapes notes in content[]', async () => {
+      mockSearch.mockResolvedValueOnce([blendJetRaw]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        noRemedyOverrides: overridesMap,
+        overriddenNoRemedyRecalls: [blendJetRaw, triangleRaw],
+      });
+
+      const result = await runToolContract(cpscSearchRecalls, {
+        title_search: 'BlendJet',
+        include: ['counts'],
+      });
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as {
+        recalls: Array<Record<string, unknown>>;
+        counts: { by_remedy_option: Array<{ option: string; recalls: number }> };
+      };
+      expect(sc.recalls[0]).toMatchObject({
+        recall_number: '24069',
+        remedy_options: ['Dispose', 'No Remedy Available'],
+        remedy_summary: 'Contact BlendJet for a free replacement base unit.',
+        last_updated: '2023-12-28',
+        data_quality_notes: [
+          expect.stringContaining(
+            'The firm is *no longer* in business [details](https://example.com).',
+          ),
+        ],
+      });
+      expect(sc.counts.by_remedy_option).toEqual([
+        { option: 'Dispose', recalls: 1 },
+        { option: 'No Remedy Available', recalls: 1 },
+      ]);
+
+      const text = wireText(result);
+      expect(text).toContain('Dispose, No Remedy Available');
+      expect(text).toContain('\\*no longer\\*');
+      expect(text).toContain('\\[details\\]');
+      expect(text).not.toContain('[details](https://example.com)');
+    });
+
+    it('merges overriddenNoRemedyRecalls for No Remedy Available and co-listed Dispose, excludes superseded Replace, and sorts newest-first', async () => {
+      const olderPrimaryNra = makeRaw({
+        RecallNumber: '16210',
+        RecallDate: '2016-07-01T00:00:00',
+        LastPublishDate: '2016-07-01T00:00:00',
+        Title: 'Older Primary No Remedy Recall',
+        RemedyOptions: [{ Option: 'No Remedy Available' }],
+      });
+
+      // remedy_option: "No Remedy Available" merges BlendJet + Triangle Tube and orders newest-first.
+      mockSearch.mockResolvedValueOnce([olderPrimaryNra]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        noRemedyOverrides: overridesMap,
+        overriddenNoRemedyRecalls: [blendJetRaw, triangleRaw],
+      });
+      const nraResult = await runToolContract(cpscSearchRecalls, {
+        remedy_option: 'No Remedy Available',
+      });
+      expect(nraResult.structuredContent).toMatchObject({
+        total_found: 3,
+        recalls: [
+          { recall_number: '25157', remedy_options: ['No Remedy Available'] },
+          { recall_number: '24069', remedy_options: ['Dispose', 'No Remedy Available'] },
+          { recall_number: '16210', remedy_options: ['No Remedy Available'] },
+        ],
+      });
+
+      // Co-listed remedy_option: "Dispose" finds BlendJet even though primary API had "Replace".
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        noRemedyOverrides: overridesMap,
+        overriddenNoRemedyRecalls: [blendJetRaw, triangleRaw],
+      });
+      const disposeResult = await runToolContract(cpscSearchRecalls, {
+        title_search: 'BlendJet',
+        remedy_option: 'Dispose',
+      });
+      expect(disposeResult.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '24069', remedy_options: ['Dispose', 'No Remedy Available'] }],
+      });
+
+      // Superseded remedy_option: "Replace" drops BlendJet after applying override.
+      mockSearch.mockResolvedValueOnce([blendJetRaw]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        noRemedyOverrides: overridesMap,
+        overriddenNoRemedyRecalls: [blendJetRaw],
+      });
+      const replaceResult = await runToolContract(cpscSearchRecalls, {
+        title_search: 'BlendJet',
+        remedy_option: 'Replace',
+      });
+      expect(replaceResult.structuredContent).toMatchObject({
+        total_found: 0,
+        recalls: [],
+      });
+
+      // Issue date bounds still filter merged overriddenNoRemedyRecalls.
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        noRemedyOverrides: overridesMap,
+        overriddenNoRemedyRecalls: [blendJetRaw, triangleRaw],
+      });
+      const dated = await runToolContract(cpscSearchRecalls, {
+        remedy_option: 'No Remedy Available',
+        date_start: '2024-01-01',
+      });
+      expect(dated.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '25157' }],
+      });
+    });
+
+    it('uses CSV-only getNoRemedyOverrides on updated_start/updated_end without remedy_option and discloses unavailability', async () => {
+      mockSearch.mockResolvedValueOnce([blendJetRaw]);
+      mockGetNoRemedyOverrides.mockResolvedValueOnce({
+        listingDate: '2026-12-21',
+        overrides: overridesMap,
+        unavailable: false,
+      });
+
+      const applied = await runToolContract(cpscSearchRecalls, {
+        updated_start: '2023-01-01',
+        updated_end: '2024-01-01',
+      });
+      expect(mockGetNoRemedyOverrides).toHaveBeenCalledTimes(1);
+      expect(mockGetMissingRecallsForList).not.toHaveBeenCalled();
+      expect(mockGetWarningsForRecallCount).not.toHaveBeenCalled();
+      expect(applied.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [
+          {
+            recall_number: '24069',
+            remedy_options: ['Dispose', 'No Remedy Available'],
+            last_updated: '2023-12-28',
+          },
+        ],
+      });
+
+      mockSearch.mockResolvedValueOnce([blendJetRaw]);
+      mockGetNoRemedyOverrides.mockResolvedValueOnce({
+        unavailable: true,
+        unavailableDetail: 'CSV fetch timed out',
+      });
+      const degraded = await runToolContract(cpscSearchRecalls, {
+        updated_start: '2023-01-01',
+      });
+      expect(degraded.structuredContent).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '24069', remedy_options: ['Replace'] }],
+        notice: expect.stringContaining('withdrawn remedies'),
+      });
+    });
+
+    it('applies LastPublishDate bounds to overriddenNoRemedyRecalls on updated_start + remedy_option while excluding listing-only recalls', async () => {
+      const listingOnly: ListingRecall = {
+        recallNumber: '26999',
+        recallDate: '2025-02-27',
+        title: 'Listing Only Recall',
+        description: null,
+        hazards: ['Fire'],
+        remedyOptions: ['No Remedy Available'],
+        remedySummary: 'Discard.',
+        injuries: '',
+        products: [],
+        manufacturers: [],
+        importers: [],
+        retailers: [],
+        distributors: [],
+        manufacturerCountries: [],
+        sourceNote: 'Listing only.',
+      };
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [listingOnly],
+        noRemedyOverrides: overridesMap,
+        overriddenNoRemedyRecalls: [blendJetRaw, triangleRaw],
+      });
+
+      const inRange = await runToolContract(cpscSearchRecalls, {
+        updated_start: '2023-12-01',
+        updated_end: '2023-12-31',
+        remedy_option: 'No Remedy Available',
+      });
+      expect(mockGetMissingRecallsForList).toHaveBeenCalledTimes(1);
+      expect(mockGetNoRemedyOverrides).not.toHaveBeenCalled();
+      expect(mockGetWarningsForRecallCount).not.toHaveBeenCalled();
+      const sc = inRange.structuredContent as Record<string, unknown>;
+      expect('warnings_found' in sc).toBe(false);
+      expect(sc).toMatchObject({
+        total_found: 1,
+        recalls: [{ recall_number: '24069', remedy_options: ['Dispose', 'No Remedy Available'] }],
+        notice: expect.stringContaining('last-updated'),
+      });
+    });
+
+    it('discloses withdrawn-remedy impact when supplemental listing degrades on recall searches', async () => {
+      mockSearch.mockResolvedValueOnce([blendJetRaw]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        degradedReason: 'loading',
+      });
+      const noOverrides = await runToolContract(cpscSearchRecalls, { title_search: 'BlendJet' });
+      expect(String((noOverrides.structuredContent as { notice?: string }).notice)).toContain(
+        'withdrawn-remedy',
+      );
+
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        degradedReason: 'unavailable',
+        noRemedyOverrides: overridesMap,
+      });
+      const partialForRemedy = await runToolContract(cpscSearchRecalls, {
+        remedy_option: 'No Remedy Available',
+      });
+      expect(String((partialForRemedy.structuredContent as { notice?: string }).notice)).toContain(
+        'withdrawn-remedy',
+      );
+    });
+
+    it('aborts getNoRemedyOverrides on primary failure and rethrows caller abort untouched', async () => {
+      let overrideSignal: AbortSignal | undefined;
+      mockGetNoRemedyOverrides.mockImplementationOnce(async (callCtx: { signal?: AbortSignal }) => {
+        overrideSignal = callCtx.signal;
+        return await new Promise((_resolve, reject) => {
+          callCtx.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        });
+      });
+      mockSearch.mockRejectedValueOnce(new Error('primary down'));
+
+      await expect(
+        cpscSearchRecalls.handler(
+          cpscSearchRecalls.input.parse({ updated_start: '2023-01-01' }),
+          ctx,
+        ),
+      ).rejects.toMatchObject({ data: { reason: 'upstream_error' } });
+      expect(overrideSignal?.aborted).toBe(true);
+
+      const controller = new AbortController();
+      const abortErr = new DOMException('Cancelled', 'AbortError');
+      const abortCtx = createMockContext({
+        errors: cpscSearchRecalls.errors,
+        signal: controller.signal,
+      }) as SearchRecallsContext;
+      mockSearch.mockResolvedValueOnce([blendJetRaw]);
+      mockGetNoRemedyOverrides.mockImplementationOnce(async () => {
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+
+      await expect(
+        cpscSearchRecalls.handler(
+          cpscSearchRecalls.input.parse({ updated_start: '2023-01-01' }),
+          abortCtx,
+        ),
+      ).rejects.toBe(abortErr);
+    });
+  });
+
+  describe('warning listing lag and warnings_listing_date (#56)', () => {
+    const sampleWarning = (overrides?: Partial<SafetyWarning>): SafetyWarning => ({
+      warningNumber: '27155',
+      warningDate: '2026-12-17',
+      title: 'CPSC Warns Consumers About Immersion Water Heaters',
+      description: 'Electrocution hazard.',
+      hazards: ['Electrocution hazard.'],
+      consumerAction: 'Stop using immediately.',
+      injuries: '',
+      products: [
+        {
+          Name: 'Immersion Water Heater',
+          Description: '',
+          Model: '',
+          Type: '',
+          CategoryID: '',
+          NumberOfUnits: '',
+        },
+      ],
+      manufacturers: [],
+      importers: [],
+      retailers: [],
+      distributors: [],
+      manufacturerCountries: ['China'],
+      cpscUrlCorrected:
+        'https://www.cpsc.gov/Warnings/2027/CPSC-Warns-Consumers-About-Immersion-Water-Heaters',
+      ...overrides,
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('discloses lag on empty warning search when date_start is after listing_date without claiming none were issued', async () => {
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+
+      const result = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        date_start: '2026-12-22',
+      });
+      const sc = result.structuredContent as {
+        total_found: number;
+        listing_date?: string;
+        notice?: string;
+      };
+      expect(sc.total_found).toBe(0);
+      expect(sc.listing_date).toBe('2026-12-21');
+      expect(sc.notice).toContain('2026-12-21');
+      expect(sc.notice).toContain('after 2026-12-21');
+      expect(sc.notice).not.toMatch(/no stop-use warnings were issued/i);
+    });
+
+    it('discloses lag on straddling-empty and non-empty warning searches ending past listing_date, and omits lag when date_end <= listing_date', async () => {
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      const straddlingEmpty = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        title_search: 'xyzzynomatch',
+        date_start: '2026-12-01',
+      });
+      expect((straddlingEmpty.structuredContent as { notice?: string }).notice).toContain(
+        'after 2026-12-21',
+      );
+
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      const nonEmptyOpenEnd = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        title_search: 'immersion water heater',
+      });
+      expect((nonEmptyOpenEnd.structuredContent as { notice?: string }).notice).toContain(
+        '2026-12-21',
+      );
+      expect((nonEmptyOpenEnd.structuredContent as { notice?: string }).notice).toContain(
+        'after 2026-12-21',
+      );
+
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      const boundedOnListingDate = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        title_search: 'immersion water heater',
+        date_end: '2026-12-21',
+      });
+      expect(
+        (boundedOnListingDate.structuredContent as { notice?: string }).notice,
+      ).toBeUndefined();
+
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      const boundedEmpty = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        title_search: 'xyzzynomatch',
+        date_end: '2026-12-20',
+      });
+      expect((boundedEmpty.structuredContent as { notice?: string }).notice).not.toContain(
+        'after 2026-12-21',
+      );
+    });
+
+    it('uses max(today, date_start) when date_end is omitted and omits lag when listingDate is absent', async () => {
+      vi.setSystemTime(new Date('2026-12-21T12:00:00Z'));
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      const futureStart = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        date_start: '2026-12-25',
+      });
+      expect((futureStart.structuredContent as { notice?: string }).notice).toContain(
+        'after 2026-12-21',
+      );
+
+      mockGetWarnings.mockResolvedValueOnce({
+        warnings: [sampleWarning()],
+        crossLinksUnavailable: false,
+      });
+      const noListingDate = await runToolContract(cpscSearchRecalls, {
+        notice_type: 'warning',
+        title_search: 'immersion water heater',
+      });
+      const sc = noListingDate.structuredContent as Record<string, unknown>;
+      expect('listing_date' in sc).toBe(false);
+      expect(sc.notice).toBeUndefined();
+    });
+
+    it('returns warnings_listing_date on recall searches whenever warnings_found and listingDate exist, renders it in content[], and appends lag only past listingDate', async () => {
+      // Zero recalls, zero warnings, effectiveEnd (2027-01-01) > listingDate (2026-12-21): must NOT flip to warning mode!
+      mockSearch.mockResolvedValueOnce([]);
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [],
+        listingDate: '2026-12-21',
+        unavailable: false,
+      });
+      const zeroRecall = await runToolContract(cpscSearchRecalls, { title_search: 'BlendJet' });
+      const zeroSc = zeroRecall.structuredContent as Record<string, unknown>;
+      expect(zeroSc).toMatchObject({
+        total_found: 0,
+        warnings_found: 0,
+        warnings_listing_date: '2026-12-21',
+        notice: expect.stringContaining('after 2026-12-21'),
+      });
+      expect('listing_date' in zeroSc).toBe(false);
+      const zeroText = wireText(zeroRecall);
+      expect(zeroText).toContain('No recalls matched the search criteria.');
+      expect(zeroText).toContain('Warning listing updated: 2026-12-21');
+
+      // date_end <= listingDate keeps warnings_listing_date but omits lag notice.
+      mockSearch.mockResolvedValueOnce([makeRaw()]);
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [],
+        listingDate: '2026-12-21',
+        unavailable: false,
+      });
+      const boundedRecall = await runToolContract(cpscSearchRecalls, {
+        title_search: 'ACME',
+        date_end: '2026-12-21',
+      });
+      const boundedSc = boundedRecall.structuredContent as Record<string, unknown>;
+      expect(boundedSc).toMatchObject({
+        total_found: 1,
+        warnings_found: 0,
+        warnings_listing_date: '2026-12-21',
+      });
+      expect(boundedSc.notice).toBeUndefined();
+      expect(wireText(boundedRecall)).toContain('Warning listing updated: 2026-12-21');
+
+      // Missing listingDate or omitted warnings_found (remedy_option / updated_start) omits warnings_listing_date.
+      mockSearch.mockResolvedValueOnce([makeRaw()]);
+      mockGetWarningsForRecallCount.mockResolvedValueOnce({
+        warnings: [],
+        unavailable: false,
+      });
+      const absentDate = await runToolContract(cpscSearchRecalls, { title_search: 'ACME' });
+      expect(
+        'warnings_listing_date' in (absentDate.structuredContent as Record<string, unknown>),
+      ).toBe(false);
+
+      mockSearch.mockResolvedValueOnce([makeRaw()]);
+      const withRemedy = await runToolContract(cpscSearchRecalls, {
+        title_search: 'ACME',
+        remedy_option: 'Refund',
+      });
+      expect(
+        'warnings_listing_date' in (withRemedy.structuredContent as Record<string, unknown>),
+      ).toBe(false);
     });
   });
 });

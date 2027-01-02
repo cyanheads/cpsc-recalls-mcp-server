@@ -28,10 +28,14 @@ import {
   tokenizeSearchQuery,
 } from '@/mcp-server/tools/text-match.js';
 import {
+  applyNoRemedyOverride,
   filterNonDuplicateMissingRecalls,
   getCpscListingService,
   type ListingRecall,
   type MissingRecallsResult,
+  NO_REMEDY_LISTING_UNAVAILABLE_NOTE,
+  type NoRemedyOverride,
+  type NoRemedyOverridesResult,
   type SafetyWarning,
   type WarningsCountResult,
   type WarningsResult,
@@ -79,6 +83,7 @@ const EMPTY_COUNTRY_ERROR =
   'Enter at least one country word (e.g. "Vietnam", "United States", "South Korea").';
 
 type TextFilterKey =
+  | 'query'
   | 'product_name'
   | 'manufacturer'
   | 'retailer'
@@ -123,6 +128,34 @@ const names = (entries: ReadonlyArray<{ Name: string }>) => entries.map((entry) 
 
 /** Every free-text filter, in the order the effective query lists them. */
 const TEXT_FILTERS: readonly TextFilter[] = [
+  /** No upstream parameter: matches across title, products, and all four company roles (not description). */
+  {
+    key: 'query',
+    text: (r) => [
+      r.Title,
+      ...names(r.Products),
+      ...names(r.Manufacturers),
+      ...names(r.Importers),
+      ...names(r.Retailers),
+      ...names(r.Distributors),
+    ],
+    listingText: (r) => [
+      r.title,
+      ...names(r.products),
+      ...r.manufacturers,
+      ...r.importers,
+      ...r.retailers,
+      ...r.distributors,
+    ],
+    warningText: (w) => [
+      w.title,
+      ...names(w.products),
+      ...w.manufacturers,
+      ...w.importers,
+      ...w.retailers,
+      ...w.distributors,
+    ],
+  },
   {
     key: 'product_name',
     param: 'ProductName',
@@ -219,12 +252,38 @@ function isAbortError(err: unknown): boolean {
 const DATE_BOUNDS = ['date_start', 'date_end', 'updated_start', 'updated_end'] as const;
 
 /**
+ * End-of-day timestamp appended to `LastPublishDateEnd` so publications after midnight on
+ * `updated_end` are included without rounding to next-day midnight on SQL Server's 3.33 ms grid.
+ */
+const UPDATED_END_SUFFIX = 'T23:59:59.997';
+
+/**
  * CPSC refuses a query string over 2,048 bytes. Keep the existing forwarded word
- * lengths; a shorter Injury prefix leaves room for all nine words, four dates,
- * format, and the longest RemedyOption (2,046 bytes combined).
+ * lengths; a shorter Injury prefix leaves room for all nine words, four dates
+ * (including `LastPublishDateEnd`'s `T23:59:59.997` suffix), format, and the
+ * longest RemedyOption (2,043 bytes combined).
  */
 const MAX_UPSTREAM_WORD_BYTES = 200;
-const MAX_UPSTREAM_INJURY_WORD_BYTES = 180;
+const MAX_UPSTREAM_INJURY_WORD_BYTES = 160;
+
+/** Format a Date as UTC ISO `"YYYY-MM-DD"`. */
+function toIsoDate(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Effective upper date covered by a search (`date_end` when supplied, otherwise the later
+ * of UTC `today` and `date_start`), used to detect when a query extends past CPSC's
+ * stop-use warning listing `Last-Modified` date.
+ */
+function effectiveSearchEnd(
+  dateStart: string | undefined,
+  dateEnd: string | undefined,
+  today: string,
+): string {
+  if (dateEnd) return dateEnd;
+  return dateStart && dateStart > today ? dateStart : today;
+}
 
 /**
  * Renders multi-line CPSC description prose as a Markdown-escaped blockquote.
@@ -285,7 +344,7 @@ const recallSchema = z
       .array(z.string().describe('Remedy type.'))
       .optional()
       .describe(
-        `${REMEDY_OPTIONS_DESCRIPTION} Multiple may apply. Present on recalls; omitted on stop-use warnings. Read remedy_summary for instructions. If missing, consult the CPSC notice using the guidance in source_note.`,
+        `${REMEDY_OPTIONS_DESCRIPTION} Multiple may apply. When CPSC's recall listing marks a recall "No Remedy Available" while the primary recall feed does not, the listing's classifications replace remedy_options and data_quality_notes records the withdrawal. Present on recalls; omitted on stop-use warnings. Read remedy_summary for instructions. If missing, consult the CPSC notice using the guidance in source_note.`,
       ),
     remedy_summary: z
       .string()
@@ -339,7 +398,7 @@ const recallSchema = z
     data_quality_notes: z
       .array(z.string().describe('One issue observed in the CPSC record.'))
       .describe(
-        'The server flags absent hazard text, missing product entries, a malformed cpsc_url, listing-sourced recall provenance, or an unnumbered stop-use warning. These checks do not assess the notice itself. Empty when no issues were detected.',
+        'The server flags absent hazard text, missing product entries, a malformed cpsc_url, listing-sourced recall provenance, withdrawn-remedy listing overrides, or an unnumbered stop-use warning. These checks do not assess the notice itself. Empty when no issues were detected.',
       ),
   })
   .describe('A CPSC recall or stop-use product safety warning record.');
@@ -401,7 +460,11 @@ interface CountableNotice {
 }
 
 /** Shapes one primary recall feed record for the response. */
-function toSearchRecall(r: RawRecall, includeDescription: boolean): SearchRecall {
+function toSearchRecall(
+  r: RawRecall,
+  includeDescription: boolean,
+  extraNotes?: readonly string[],
+): SearchRecall {
   const hazards = r.Hazards.map((h) => h.Name).filter(Boolean);
   const products = r.Products.map(recallProduct);
 
@@ -411,6 +474,10 @@ function toSearchRecall(r: RawRecall, includeDescription: boolean): SearchRecall
   }
   if (products.length === 0) {
     data_quality_notes.push('CPSC listed no product entries for this recall.');
+  }
+  const notice = recallNotice(r.URL, data_quality_notes);
+  if (extraNotes) {
+    data_quality_notes.push(...extraNotes);
   }
 
   return {
@@ -433,7 +500,7 @@ function toSearchRecall(r: RawRecall, includeDescription: boolean): SearchRecall
     retailers: r.Retailers.map((ret) => ret.Name).filter(Boolean),
     distributors: r.Distributors.map((d) => d.Name).filter(Boolean),
     manufacturer_countries: r.ManufacturerCountries.map((c) => c.Country).filter(Boolean),
-    ...recallNotice(r.URL, data_quality_notes),
+    ...notice,
     images: r.Images.map((img) => ({ url: img.URL, caption: img.Caption })),
     coordinated_recalls: r.Inconjunctions.map((inj) => inj.URL).filter(Boolean),
     data_quality_notes,
@@ -720,7 +787,7 @@ function renderRecallBlock(r: SearchRecall): string {
   }
   lines.push(renderNotice(r.notice_type === 'warning' ? 'View warning' : 'View recall', r));
   if (r.data_quality_notes.length > 0) {
-    lines.push(`**Data quality (server-assessed):** ${r.data_quality_notes.join(' ')}`);
+    lines.push(`**Data quality (server-assessed):** ${r.data_quality_notes.map(md).join(' ')}`);
   }
   lines.push('---');
   return lines.join('\n');
@@ -765,6 +832,7 @@ interface PageState {
   total_found: number;
   truncated: boolean;
   warnings_found?: number | undefined;
+  warnings_listing_date?: string | undefined;
 }
 
 /** The text after the record blocks, for a page that returned `returned` records. */
@@ -789,6 +857,12 @@ function renderFooter(page: PageState, returned: number, isWarningResult: boolea
   if (page.listing_date !== undefined) {
     lines.push(`Warning listing updated: ${page.listing_date}`);
   }
+  if (
+    page.warnings_listing_date !== undefined &&
+    page.warnings_listing_date !== page.listing_date
+  ) {
+    lines.push(`Warning listing updated: ${page.warnings_listing_date}`);
+  }
   lines.push(`Source: ${page.source_note}`);
   lines.push(`CPSC jurisdiction: ${page.cpsc_jurisdiction}`);
   return lines.join('\n');
@@ -807,11 +881,28 @@ function zeroMatchNotice(
   hasCountry: boolean,
   noticeType: NoticeType,
   warningsFound?: number,
+  warningLag?: { readonly dateStart: string | undefined; readonly listingDate: string },
 ): string {
   const isWarning = noticeType === 'warning';
+  if (
+    isWarning &&
+    warningLag !== undefined &&
+    warningLag.dateStart !== undefined &&
+    warningLag.dateStart > warningLag.listingDate
+  ) {
+    return [
+      `CPSC's stop-use warning listing was last updated ${warningLag.listingDate}, so stop-use warnings issued after ${warningLag.listingDate} are not yet in the listing (date_start ${warningLag.dateStart} is after ${warningLag.listingDate}).`,
+      `Check cpsc.gov for newer stop-use warnings, or lower date_start to ${warningLag.listingDate} or earlier to search older warnings.`,
+      JURISDICTION,
+    ].join(' ');
+  }
   const plural = isWarning ? 'stop-use warnings' : 'recalls';
   const singular = isWarning ? 'stop-use warning' : 'recall';
-  const parts = [`No ${plural} matched every search criterion.`];
+  const parts = [
+    isWarning && warningLag !== undefined
+      ? `No stop-use warnings in CPSC's listing (last updated ${warningLag.listingDate}) matched every search criterion.`
+      : `No ${plural} matched every search criterion.`,
+  ];
   if (!isWarning && warningsFound !== undefined && warningsFound > 0) {
     parts.push(
       `${warningsFound} CPSC stop-use warning${warningsFound === 1 ? '' : 's'} also matched — call cpsc_search_recalls with notice_type: "warning" to list them.`,
@@ -880,6 +971,11 @@ function zeroMatchNotice(
         : 'Widen the date bounds.',
     );
   }
+  if (isWarning && warningLag !== undefined) {
+    parts.push(
+      `Stop-use warnings issued after ${warningLag.listingDate} are not yet in CPSC's warning listing.`,
+    );
+  }
   parts.push(JURISDICTION);
   return parts.join(' ');
 }
@@ -897,7 +993,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
   const paging = createCountPaging('cpsc_search_recalls', PAGE_CEILING, clampLimits);
   return tool('cpsc_search_recalls', {
     title: 'Search CPSC Recalls',
-    description: `Search consumer product recalls and stop-use product safety warnings from the CPSC (Consumer Product Safety Commission) — toys, electronics, furniture, appliances, children's products, tools, and clothing. Set notice_type to "recall" (default) for formal product recalls (also reporting warnings_found when stop-use warnings match the same criteria) or "warning" for CPSC stop-use product safety warnings. Give at least one filter or date bound; to browse the latest recalls or warnings without one, use cpsc_get_recent. Filters combine with AND, and a text filter matches records whose field contains every one of its words, in any order — each word as a case-insensitive substring with no stemming, so "fire" also matches fireworks and "battery" misses batteries; search a stem instead ("batter" finds battery and batteries). Apostrophes, accents, trademark/copyright marks, dashes, surrounding quotes, and standalone & vs "and" are normalized (inch marks like 10" stay intact), though omitting a mid-word apostrophe or mark (such as "ONeill" for "O'Neill") can still miss. Start with title_search when you have a product in hand — CPSC titles carry the brand, product, and hazard phrasing. For hazard types ("fire", "choking", "burn"), use hazard_search, which matches hazard descriptions, product names, remedy instructions, and recall titles. Use injury_search for incident narratives, remedy_option for a classified remedy (recalls only), manufacturer_country for country of manufacture, and upc for barcode candidates. Use include with "description" to return full descriptions on every row or "counts" for pre-paging totals by year, remedy option, and country. When manufacturer finds nothing, try importer, retailer, or distributor: many recalls name one of those as the responsible company. Page past limit with offset — total_found counts every match and has_more says whether more remain; a page holds up to ${PAGE_CEILING} recalls. Continue by adding the number returned to offset. Pass a recall_number or warning_number to cpsc_get_recall for the full record, including the complete description, and all images. CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.`,
+    description: `Search consumer product recalls and stop-use product safety warnings from the CPSC (Consumer Product Safety Commission) — toys, electronics, furniture, appliances, children's products, tools, and clothing. Set notice_type to "recall" (default) for formal product recalls (also reporting warnings_found when stop-use warnings match the same criteria) or "warning" for CPSC stop-use product safety warnings. Give at least one filter or date bound; to browse the latest recalls or warnings without one, use cpsc_get_recent. Filters combine with AND, and a text filter matches records whose field contains every one of its words, in any order — each word as a case-insensitive substring with no stemming, so "fire" also matches fireworks and "battery" misses batteries; search a stem instead ("batter" finds battery and batteries). Apostrophes, accents, trademark/copyright marks, dashes, surrounding quotes, and standalone & vs "and" are normalized (inch marks like 10" stay intact), and hyphenated words (such as "bed-rail") also match spaced or joined forms while numeric codes (such as "10-20") stay literal, though omitting a mid-word apostrophe or mark (such as "ONeill" for "O'Neill") can still miss. Start with query when you have a brand or store and a product — it matches across title, product names, and manufacturer, importer, retailer, and distributor names; narrow with title_search (CPSC titles carry the brand, product, and hazard phrasing) or a specific role filter. For hazard types ("fire", "choking", "burn"), use hazard_search, which matches hazard descriptions, product names, remedy instructions, and recall titles. Use injury_search for incident narratives, remedy_option for a classified remedy (recalls only), manufacturer_country for country of manufacture, and upc for barcode candidates. Use include with "description" to return full descriptions on every row or "counts" for pre-paging totals by year, remedy option, and country. When manufacturer finds nothing, try query, importer, retailer, or distributor: many recalls name one of those as the responsible company. Page past limit with offset — total_found counts every match and has_more says whether more remain; a page holds up to ${PAGE_CEILING} recalls. Continue by adding the number returned to offset. Pass a recall_number or warning_number to cpsc_get_recall for the full record, including the complete description, and all images. For CPSC staff Notices of Violation (requested corrective actions that may not lead to a recall), check cpsc_search_violations. CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.`,
     annotations: { readOnlyHint: true, idempotentHint: true },
 
     /**
@@ -914,29 +1010,32 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         .describe(
           'Type of CPSC notice to search: "recall" (default) for formal product recalls, or "warning" for CPSC stop-use product safety warnings.',
         ),
+      query: textFilterSchema(
+        'General keyword search across title, product names, and manufacturer, importer, retailer, or distributor names — not descriptions. Matches notices where every word appears across those fields, in any order, each as a case-insensitive substring with no stemming, e.g. "Walmart space heater", "Target high chair", "Graco stroller". Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words (such as "bed-rail") also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Start here when you have a brand or store and a product; narrow with title_search or a specific role filter.',
+      ),
       product_name: textFilterSchema(
-        'Product name to search for, e.g. "crib", "space heater", "bicycle". Matches recalls whose product names contain every word, in any order, each as a case-insensitive substring with no stemming — partial words work. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss.',
+        'Product name to search for, e.g. "crib", "space heater", "bicycle". Matches recalls whose product names contain every word, in any order, each as a case-insensitive substring with no stemming — partial words work. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss.',
       ),
       manufacturer: textFilterSchema(
-        'Manufacturer name, e.g. "Samsung", "LEGO". Matches recalls whose manufacturer names contain every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Many recalls name the importer, retailer, or distributor rather than the manufacturer — try those filters when this finds nothing.',
+        'Manufacturer name, e.g. "Samsung", "LEGO". Matches recalls whose manufacturer names contain every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Many recalls name the importer, retailer, or distributor rather than the manufacturer — try query or those role filters when this finds nothing.',
       ),
       retailer: textFilterSchema(
-        'Retailer name, e.g. "Walmart", "Target", "Amazon". Matches recalls whose retailer text (store name, dates sold, and price) contains every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss.',
+        'Retailer name, e.g. "Walmart", "Target", "Amazon". Matches recalls whose retailer text (store name, dates sold, and price) contains every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss.',
       ),
       importer: textFilterSchema(
-        'Importer company name. Matches recalls whose importer names contain every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Use when searching for recalls by the company that brought the product into the US.',
+        'Importer company name. Matches recalls whose importer names contain every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Use when searching for recalls by the company that brought the product into the US.',
       ),
       distributor: textFilterSchema(
-        'Distributor company name, e.g. "Walmart", "Costco". Matches recalls whose distributor names contain every word, in any order, each as a case-insensitive substring with no stemming — a role distinct from retailer and importer, and listed on far fewer recalls. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss.',
+        'Distributor company name, e.g. "Walmart", "Costco". Matches recalls whose distributor names contain every word, in any order, each as a case-insensitive substring with no stemming — a role distinct from retailer and importer, and listed on far fewer recalls. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss.',
       ),
       title_search: textFilterSchema(
-        'Keyword search within the recall title, e.g. "chandelier", "space heater", "Graco crib". Matches titles containing every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. CPSC titles name the brand, the product, and the hazard, which makes this the highest-signal single filter for most searches.',
+        'Keyword search within the recall title, e.g. "chandelier", "space heater", "Graco crib". Matches titles containing every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. CPSC titles name the brand, the product, and the hazard; use query first when brand or store and product may sit in different fields, or title_search to narrow to titles.',
       ),
       description_search: textFilterSchema(
-        'Keyword search within the recall description only — not the title, hazard text, or remedy instructions; matches descriptions containing every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Use for product details not captured in product_name — model numbers, colors, sale channels. For hazard concepts, prefer hazard_search; for the recall headline, prefer title_search.',
+        'Keyword search within the recall description only — not the title, hazard text, or remedy instructions; matches descriptions containing every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Use for product details not captured in product_name — model numbers, colors, sale channels. For hazard concepts, prefer hazard_search; for the recall headline, prefer title_search.',
       ),
       remedy: textFilterSchema(
-        'Keyword search within the free-text remedy instructions, e.g. "repair", "refund", "firmware update"; matches instructions containing every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. This searches the remedy text, not the remedy_options categories — "repair" matches records whose remedy_options list only "Refund" but whose instructions describe a free repair kit. Use remedy_option for the classified category. Use hazard_search instead to match remedy text as one of several fields.',
+        'Keyword search within the free-text remedy instructions, e.g. "repair", "refund", "firmware update"; matches instructions containing every word, in any order, each as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. This searches the remedy text, not the remedy_options categories — "repair" matches records whose remedy_options list only "Refund" but whose instructions describe a free repair kit. Use remedy_option for the classified category. Use hazard_search instead to match remedy text as one of several fields.',
       ),
       remedy_option: z
         .preprocess(
@@ -955,10 +1054,10 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         )
         .optional()
         .describe(
-          'One CPSC remedy classification (recalls only; rejected when notice_type is "warning"). Use remedy to search instructions, including recalls with no classification and stop-use warnings.',
+          'One CPSC remedy classification (recalls only; rejected when notice_type is "warning"). Includes recalls whose remedy CPSC later marked "No Remedy Available" in its recall listing, and excludes superseded classifications on those recalls. Use remedy to search instructions, including recalls with no classification and stop-use warnings.',
         ),
       injury_search: textFilterSchema(
-        'Keyword search within the CPSC incident and injury narrative. Matches every word in any order as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Read the narrative: it can deny that an incident occurred, and some recalls have no narrative.',
+        'Keyword search within the CPSC incident and injury narrative. Matches every word in any order as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. Read the narrative: it can deny that an incident occurred, and some recalls have no narrative.',
       ),
       upc: z
         .string()
@@ -971,7 +1070,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
           'Search structured UPCs and numeric candidates in descriptions by full code or trailing digits. Enter 6–14 digits with at most one ASCII space or hyphen between digits. Adjacent codes in descriptions count separately. Spacing can be ambiguous, so confirm a hit in the full recall. CPSC rarely lists UPCs, so a miss calls for a brand and product search.',
         ),
       hazard_search: textFilterSchema(
-        'Hazard or safety-concept keyword, e.g. "fire", "choking", "burn", "tip-over dresser". Matches when every word appears in the hazard descriptions, product names, remedy instructions, or recall titles — each word in any of the four, in any order, as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. The filter to use for hazard types; combine it with another filter to narrow a broad hazard.',
+        'Hazard or safety-concept keyword, e.g. "fire", "choking", "burn", "tip-over dresser". Matches when every word appears in the hazard descriptions, product names, remedy instructions, or recall titles — each word in any of the four, in any order, as a case-insensitive substring with no stemming. Normalizes apostrophes, accents, marks, dashes, quotes, and standalone &; hyphenated words also match spaced or joined forms while numeric codes stay literal; omitting a mid-word apostrophe or mark (e.g. "ONeill") can still miss. The filter to use for hazard types; combine it with another filter to narrow a broad hazard.',
       ),
       manufacturer_country: z
         .string()
@@ -1048,6 +1147,12 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         .describe(
           'ISO 8601 UTC date (YYYY-MM-DD) the CPSC product safety warning listing was last updated, included when notice_type is "warning".',
         ),
+      warnings_listing_date: z
+        .string()
+        .optional()
+        .describe(
+          'ISO 8601 UTC date (YYYY-MM-DD) the CPSC product safety warning listing was last updated, included on recall searches whenever warnings_found is returned and the listing date is available.',
+        ),
       truncated: z
         .boolean()
         .describe('True when matching records remain past this page — always equal to has_more.'),
@@ -1075,7 +1180,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         .string()
         .optional()
         .describe(
-          `Present when the page needs explaining: zero matches (with which criterion to relax), an offset past the last match, a page capped at ${PAGE_CEILING} recalls under a larger limit with more records remaining, matching stop-use warnings found on a recall search, or excluded/unavailable supplemental CPSC listings.`,
+          `Present when the page needs explaining: zero matches (with which criterion to relax), an offset past the last match, a page capped at ${PAGE_CEILING} recalls under a larger limit with more records remaining, matching stop-use warnings found on a recall search, warning listing lag past its last-updated date, or excluded/unavailable supplemental CPSC listings.`,
         ),
     },
 
@@ -1092,7 +1197,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         code: JsonRpcErrorCode.ValidationError,
         when: 'No search criterion was given: all filters and date bounds were omitted or blank',
         recovery:
-          'Set at least one criterion — title_search, product_name, manufacturer, importer, retailer, distributor, description_search, remedy, remedy_option, injury_search, hazard_search, manufacturer_country, upc, or a date bound (date_start, date_end, updated_start, updated_end). To browse the latest recalls or stop-use warnings without a filter, call cpsc_get_recent instead.',
+          'Set at least one criterion — query, title_search, product_name, manufacturer, importer, retailer, distributor, description_search, remedy, remedy_option, injury_search, hazard_search, manufacturer_country, upc, or a date bound (date_start, date_end, updated_start, updated_end). To browse the latest recalls or stop-use warnings without a filter, call cpsc_get_recent instead.',
       },
       {
         reason: 'invalid_date_range',
@@ -1122,6 +1227,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
       const noticeType: NoticeType = input.notice_type;
       ctx.log.info('Searching CPSC notices', {
         notice_type: noticeType,
+        query: input.query,
         product_name: input.product_name,
         manufacturer: input.manufacturer,
         retailer: input.retailer,
@@ -1221,6 +1327,8 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
       const includes = new Set(input.include ?? []);
       const includeDescription = includes.has('description');
       const includeCounts = includes.has('counts');
+      const today = toIsoDate(new Date());
+      const effectiveEnd = effectiveSearchEnd(criteria.dateStart, criteria.dateEnd, today);
 
       const effectiveQuery = [
         ...(noticeType === 'warning' ? ['notice_type="warning"'] : []),
@@ -1269,6 +1377,10 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         } = paging.slice(matched, input, ctx, 'stop-use warnings');
         const recalls = rows.map((w) => toWarningSearchRecall(w, includeDescription));
         const returned = recalls.length;
+        const warningLagDate =
+          warningsResult.listingDate !== undefined && effectiveEnd > warningsResult.listingDate
+            ? warningsResult.listingDate
+            : undefined;
 
         const noticeParts: string[] = [];
         const baseNotice =
@@ -1281,11 +1393,21 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
                 upc !== undefined,
                 countryFilter !== undefined,
                 'warning',
+                undefined,
+                warningLagDate !== undefined
+                  ? { dateStart: criteria.dateStart, listingDate: warningLagDate }
+                  : undefined,
               )
             : input.offset >= total_found
               ? `Offset ${input.offset} is past the last of the ${total_found} matching stop-use warning${total_found === 1 ? '' : 's'}, so this page is empty. Use an offset below ${total_found}.`
               : [capNotice, upc && WARNING_UPC_CONFIRMATION].filter(Boolean).join(' ');
         if (baseNotice) noticeParts.push(baseNotice);
+
+        if (total_found > 0 && warningLagDate !== undefined) {
+          noticeParts.push(
+            `CPSC's stop-use warning listing was last updated ${warningLagDate}; stop-use warnings issued after ${warningLagDate} are not yet included.`,
+          );
+        }
 
         if (warningsResult.crossLinksUnavailable) {
           noticeParts.push(
@@ -1327,7 +1449,9 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         ...(input.date_start && { RecallDateStart: input.date_start }),
         ...(input.date_end && { RecallDateEnd: input.date_end }),
         ...(input.updated_start && { LastPublishDateStart: input.updated_start }),
-        ...(input.updated_end && { LastPublishDateEnd: input.updated_end }),
+        ...(input.updated_end && {
+          LastPublishDateEnd: `${input.updated_end}${UPDATED_END_SUFFIX}`,
+        }),
         ...(remedyOption && { RemedyOption: remedyOption }),
       };
       for (const filter of filters) {
@@ -1350,20 +1474,25 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
 
       let raw: RawRecall[];
       let missingResult: MissingRecallsResult | undefined;
+      let noRemedyOverridesResult: NoRemedyOverridesResult | undefined;
       let warningsCountResult: WarningsCountResult | undefined;
       let missingPromise: Promise<MissingRecallsResult> | undefined;
+      let noRemedyOverridesPromise: Promise<NoRemedyOverridesResult> | undefined;
       let warningsCountPromise: Promise<WarningsCountResult> | undefined;
 
       try {
-        if (!hasUpdatedBound) {
-          const listingSvc = getCpscListingService();
+        const listingSvc = getCpscListingService();
+        if (!hasUpdatedBound || hasRemedyOption) {
           missingPromise = listingSvc.getMissingRecallsForList(supplementCtx);
           // Attach no-op handler immediately so an early rejection before `svc.search` settles never fires UnhandledPromiseRejection.
           missingPromise.catch(() => {});
-          if (!hasRemedyOption) {
+          if (!hasUpdatedBound && !hasRemedyOption) {
             warningsCountPromise = listingSvc.getWarningsForRecallCount(supplementCtx);
             warningsCountPromise.catch(() => {});
           }
+        } else {
+          noRemedyOverridesPromise = listingSvc.getNoRemedyOverrides(supplementCtx);
+          noRemedyOverridesPromise.catch(() => {});
         }
 
         try {
@@ -1379,8 +1508,9 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
           });
         }
 
-        const [missingSettled, warningsSettled] = await Promise.allSettled([
+        const [missingSettled, noRemedySettled, warningsSettled] = await Promise.allSettled([
           missingPromise,
+          noRemedyOverridesPromise,
           warningsCountPromise,
         ]);
 
@@ -1402,6 +1532,19 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
           missingResult = missingSettled.value;
         }
 
+        if (noRemedySettled.status === 'rejected') {
+          if (isAbortError(noRemedySettled.reason)) throw noRemedySettled.reason;
+          noRemedyOverridesResult = {
+            unavailable: true,
+            unavailableDetail:
+              noRemedySettled.reason instanceof Error
+                ? noRemedySettled.reason.message
+                : String(noRemedySettled.reason),
+          };
+        } else {
+          noRemedyOverridesResult = noRemedySettled.value;
+        }
+
         if (warningsSettled.status === 'rejected') {
           if (isAbortError(warningsSettled.reason)) throw warningsSettled.reason;
           warningsCountResult = {
@@ -1417,19 +1560,54 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         }
       } finally {
         childController.abort();
-        await Promise.allSettled([missingPromise, warningsCountPromise]);
+        await Promise.allSettled([missingPromise, noRemedyOverridesPromise, warningsCountPromise]);
+      }
+
+      const noRemedyOverrides: ReadonlyMap<string, NoRemedyOverride> | undefined =
+        missingResult?.noRemedyOverrides ?? noRemedyOverridesResult?.overrides;
+
+      let candidateRaw: readonly RawRecall[] = raw;
+      let mergedOverridden = false;
+      if (hasRemedyOption && missingResult?.overriddenNoRemedyRecalls?.length) {
+        const seenNumbers = new Set(raw.map((r) => r.RecallNumber.toLowerCase()));
+        const extras: RawRecall[] = [];
+        for (const candidate of missingResult.overriddenNoRemedyRecalls) {
+          const key = candidate.RecallNumber.toLowerCase();
+          if (seenNumbers.has(key)) continue;
+          const recallDate = candidate.RecallDate.slice(0, 10);
+          if (input.date_start && recallDate < input.date_start) continue;
+          if (input.date_end && (!recallDate || recallDate > input.date_end)) continue;
+          const publishDate = candidate.LastPublishDate.slice(0, 10);
+          if (input.updated_start && publishDate < input.updated_start) continue;
+          if (input.updated_end && (!publishDate || publishDate > input.updated_end)) continue;
+          seenNumbers.add(key);
+          extras.push(candidate);
+        }
+        if (extras.length > 0) {
+          candidateRaw = [...raw, ...extras];
+          mergedOverridden = true;
+        }
       }
 
       /**
        * Deduplicate listing-sourced recalls against the primary feed before filtering so
        * an authoritative feed record is never duplicated by a listing row. Word and country
-       * checks then run over the full set so total_found and counts aggregate post-filter
-       * and pre-window.
+       * checks then run over the full set (with withdrawn-remedy overrides applied first)
+       * so total_found and counts aggregate post-filter and pre-window.
        */
-      const uniqueMissing = filterNonDuplicateMissingRecalls(raw, missingResult?.recalls ?? []);
+      const uniqueMissing = hasUpdatedBound
+        ? []
+        : filterNonDuplicateMissingRecalls(candidateRaw, missingResult?.recalls ?? []);
 
-      const apiBeforeHazard = raw.filter(
-        (r) =>
+      const resolvedApi = candidateRaw.map((r) => {
+        const applied = applyNoRemedyOverride(r, noRemedyOverrides);
+        return applied.note !== undefined
+          ? { raw: applied.recall, noRemedyNote: applied.note }
+          : { raw: applied.recall };
+      });
+
+      const apiBeforeHazard = resolvedApi.filter(
+        ({ raw: r }) =>
           otherFilters.every((f) => matchesNormalizedWords(f.text(r), f.words)) &&
           (!countryFilter ||
             matchesManufacturerCountry(
@@ -1440,7 +1618,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
           (!upcQuery || matchesUpc(r, upcQuery)),
       );
       const apiMatched = hazardFilter
-        ? apiBeforeHazard.filter((r) =>
+        ? apiBeforeHazard.filter(({ raw: r }) =>
             matchesNormalizedWords(hazardFilter.text(r), hazardFilter.words),
           )
         : apiBeforeHazard;
@@ -1450,7 +1628,12 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         apiBeforeHazard.length + missingFiltered.matchedBeforeHazard.length;
 
       type MergedRecallEntry =
-        | { readonly kind: 'api'; readonly recallDate: string; readonly raw: RawRecall }
+        | {
+            readonly kind: 'api';
+            readonly noRemedyNote?: string;
+            readonly recallDate: string;
+            readonly raw: RawRecall;
+          }
         | {
             readonly kind: 'listing';
             readonly recallDate: string;
@@ -1465,10 +1648,11 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
       );
 
       const merged: MergedRecallEntry[] = [
-        ...apiMatched.map((r) => ({
+        ...apiMatched.map((entry) => ({
           kind: 'api' as const,
-          recallDate: r.RecallDate.slice(0, 10),
-          raw: r,
+          recallDate: entry.raw.RecallDate.slice(0, 10),
+          raw: entry.raw,
+          ...(entry.noRemedyNote !== undefined ? { noRemedyNote: entry.noRemedyNote } : {}),
         })),
         ...sortedMissing.map((r) => ({
           kind: 'listing' as const,
@@ -1476,7 +1660,7 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
           listing: r,
         })),
       ];
-      if (sortedMissing.length > 0) {
+      if (sortedMissing.length > 0 || mergedOverridden) {
         merged.sort((a, b) => compareDesc(a.recallDate, b.recallDate));
       }
 
@@ -1487,6 +1671,8 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         !warningsCountResult.unavailable
           ? filterWarnings(warningsCountResult.warnings, criteria).matched.length
           : undefined;
+      const warningsListingDate =
+        warningsFound !== undefined ? warningsCountResult?.listingDate : undefined;
 
       const total_found = merged.length;
       const counts = includeCounts
@@ -1509,7 +1695,11 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
       const { rows, hasMore: has_more, capNotice } = paging.slice(merged, input, ctx);
       const recalls = rows.map((entry) =>
         entry.kind === 'api'
-          ? toSearchRecall(entry.raw, includeDescription)
+          ? toSearchRecall(
+              entry.raw,
+              includeDescription,
+              entry.noRemedyNote !== undefined ? [entry.noRemedyNote] : undefined,
+            )
           : toListingSearchRecall(entry.listing, includeDescription),
       );
       const returned = recalls.length;
@@ -1543,11 +1733,35 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
       }
 
       if (!hasUpdatedBound && missingResult?.degradedReason) {
-        noticeParts.push(
-          missingResult.degradedReason === 'loading'
-            ? 'The supplemental CPSC recall listing was still loading, so results reflect the primary CPSC recall feed only.'
-            : 'The supplemental CPSC recall listing was unavailable, so results reflect the primary CPSC recall feed only.',
-        );
+        const state =
+          missingResult.degradedReason === 'loading' ? 'was still loading' : 'was unavailable';
+        if (!missingResult.noRemedyOverrides) {
+          noticeParts.push(
+            `The supplemental CPSC recall listing ${state}, so results reflect the primary CPSC recall feed only and withdrawn-remedy status could not be checked.`,
+          );
+        } else if (hasRemedyOption && !missingResult.overriddenNoRemedyRecalls) {
+          noticeParts.push(
+            `The supplemental CPSC recall listing ${state}, so listing-only recalls are omitted and withdrawn-remedy matches for remedy_option may be incomplete.`,
+          );
+        } else {
+          noticeParts.push(
+            `The supplemental CPSC recall listing ${state}, so results reflect the primary CPSC recall feed only.`,
+          );
+        }
+      } else if (hasUpdatedBound && hasRemedyOption && missingResult?.degradedReason) {
+        const state =
+          missingResult.degradedReason === 'loading' ? 'was still loading' : 'was unavailable';
+        if (!missingResult.noRemedyOverrides) {
+          noticeParts.push(
+            `CPSC's recall listing ${state}, so withdrawn-remedy status could not be checked and remedy_option matches may be incomplete.`,
+          );
+        } else if (!missingResult.overriddenNoRemedyRecalls) {
+          noticeParts.push(
+            `CPSC's recall listing ${state}, so withdrawn-remedy matches for remedy_option may be incomplete.`,
+          );
+        }
+      } else if (hasUpdatedBound && !hasRemedyOption && noRemedyOverridesResult?.unavailable) {
+        noticeParts.push(NO_REMEDY_LISTING_UNAVAILABLE_NOTE);
       }
 
       if (!hasUpdatedBound && !hasRemedyOption && warningsCountResult?.unavailable) {
@@ -1559,6 +1773,12 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
       if (total_found > 0 && warningsFound !== undefined && warningsFound > 0) {
         noticeParts.push(
           `${warningsFound} CPSC stop-use warning${warningsFound === 1 ? '' : 's'} also matched — call cpsc_search_recalls with notice_type: "warning" to list them.`,
+        );
+      }
+
+      if (warningsListingDate !== undefined && effectiveEnd > warningsListingDate) {
+        noticeParts.push(
+          `warnings_found reflects CPSC's stop-use warning listing as of ${warningsListingDate}; stop-use warnings issued after ${warningsListingDate} are not yet included.`,
         );
       }
 
@@ -1583,6 +1803,9 @@ export function createCpscSearchRecalls(clampLimits: boolean) {
         recalls,
         ...(counts !== undefined ? { counts } : {}),
         ...(warningsFound !== undefined ? { warnings_found: warningsFound } : {}),
+        ...(warningsListingDate !== undefined
+          ? { warnings_listing_date: warningsListingDate }
+          : {}),
         truncated: has_more,
         has_more,
       };

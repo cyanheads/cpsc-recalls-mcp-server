@@ -20,6 +20,9 @@ vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async (importOriginal)
     await importOriginal<typeof import('@/services/cpsc-recall/cpsc-listing-service.js')>();
   const listingMock = {
     getMissingRecallsForList: vi.fn().mockResolvedValue({ recalls: [] }),
+    getNoRemedyOverrides: vi.fn().mockResolvedValue({ overrides: new Map(), unavailable: false }),
+    getNoRemedyOverrideForRecall: vi.fn().mockResolvedValue({ unavailable: false }),
+    lookupListingRecall: vi.fn().mockResolvedValue({ kind: 'none' }),
     lookupMissingRecall: vi.fn().mockResolvedValue(null),
     getWarnings: vi.fn().mockResolvedValue({ warnings: [], crossLinksUnavailable: false }),
     getWarningsForRecallCount: vi.fn().mockResolvedValue({ warnings: [], unavailable: false }),
@@ -328,7 +331,8 @@ describe('CpscRecallService', () => {
       expect(query).toMatchObject({
         RemedyOption: 'No Remedy Available',
         RecallTitle: 'x'.repeat(200),
-        Injury: 'x'.repeat(180),
+        Injury: 'x'.repeat(160),
+        LastPublishDateEnd: '2026-12-31T23:59:59.997',
       });
     });
 
