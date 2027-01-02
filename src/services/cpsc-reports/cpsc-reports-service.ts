@@ -56,6 +56,7 @@ const EXPECTED_HEADER_COLUMNS: ReadonlyArray<readonly [number, string]> = [
   [10, 'Manufacturer / Importer / Private Labeler Name'],
   [11, 'Brand'],
   [12, 'Model Name or Number'],
+  [14, 'UPC'],
   [21, 'Incident Description'],
   [26, '(Primary) Victim Severity'],
   [29, "(Primary) Victim's Age (years)"],
@@ -63,26 +64,121 @@ const EXPECTED_HEADER_COLUMNS: ReadonlyArray<readonly [number, string]> = [
   [39, 'Associated Report Numbers'],
 ];
 
-const HAS_ALNUM = /[\p{L}\p{N}]/u;
+/** Matches any Unicode letter or number (ASCII in `classifyCodePoint` takes a range fast path). */
+const ALNUM = /[\p{L}\p{N}]/u;
+
+/** Fast-path test for any ASCII hyphen, Unicode dash, minus sign, or forward slash. */
+const INTERNAL_SEPARATOR_CHAR = /[\p{Pd}−/]/u;
+
+/** Non-ASCII Unicode dash or minus sign (`>= 0x80`; ASCII `-` and `/` handled directly). */
+const UNICODE_SEP = /[\p{Pd}−]/u;
+
+/** Classifies a Unicode code point: `1` = `[\p{L}\p{N}]`, `2` = `[\p{Pd}−/]`, `0` = other. */
+function classifyCodePoint(cp: number): 0 | 1 | 2 {
+  if (cp < 0x80) {
+    if ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) return 1;
+    if (cp === 45 || cp === 47) return 2;
+    return 0;
+  }
+  const ch = String.fromCodePoint(cp);
+  if (ALNUM.test(ch)) return 1;
+  if (UNICODE_SEP.test(ch)) return 2;
+  return 0;
+}
+
+/**
+ * Replaces internal `[\p{Pd}−/]+` runs bounded on both sides by `[\p{L}\p{N}]` with one
+ * space whenever at least one adjacent alphanumeric segment has at least two characters.
+ * Leaves 1-char/1-char pairs (`A/C`, `N/A`, `1/2`), leading/trailing separators (`-foo`,
+ * `foo/`), and separator-only tokens (`-`, `/`, `---`) intact in one linear pass.
+ */
+function replaceInternalSeparators(text: string): string {
+  if (!INTERNAL_SEPARATOR_CHAR.test(text)) return text;
+
+  let prevAlnumEnd = -1;
+  let prevAlnumCount = 0;
+  let pendingSepStart = -1;
+  let pendingSepEnd = -1;
+  let lastCopied = 0;
+  const parts: string[] = [];
+
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const start = i;
+    const cp = text.codePointAt(i) as number;
+    const kind = classifyCodePoint(cp);
+    i += cp > 0xffff ? 2 : 1;
+
+    if (kind === 1) {
+      let cpCount = 1;
+      while (i < len) {
+        const nextCp = text.codePointAt(i) as number;
+        if (classifyCodePoint(nextCp) !== 1) break;
+        cpCount++;
+        i += nextCp > 0xffff ? 2 : 1;
+      }
+      if (pendingSepEnd === start && (prevAlnumCount >= 2 || cpCount >= 2)) {
+        parts.push(text.slice(lastCopied, pendingSepStart), ' ');
+        lastCopied = pendingSepEnd;
+      }
+      pendingSepStart = -1;
+      pendingSepEnd = -1;
+      prevAlnumEnd = i;
+      prevAlnumCount = cpCount;
+    } else if (kind === 2) {
+      while (i < len) {
+        const nextCp = text.codePointAt(i) as number;
+        if (classifyCodePoint(nextCp) !== 2) break;
+        i += nextCp > 0xffff ? 2 : 1;
+      }
+      if (prevAlnumEnd === start) {
+        pendingSepStart = start;
+        pendingSepEnd = i;
+      } else {
+        pendingSepStart = -1;
+        pendingSepEnd = -1;
+      }
+    } else {
+      pendingSepStart = -1;
+      pendingSepEnd = -1;
+      prevAlnumEnd = -1;
+      prevAlnumCount = 0;
+    }
+  }
+
+  if (lastCopied === 0) return text;
+  parts.push(text.slice(lastCopied));
+  return parts.join('');
+}
 
 /**
  * Normalizes a query for the upstream search parameter without altering letter case:
- * collapses whitespace and rewrites standalone `&` tokens to `and` when accompanied by
- * at least one alphanumeric token (SaferProducts.gov returns 0 matches for standalone `&`,
- * while embedded forms such as `AT&T` match natively).
+ * 1. Trims and collapses internal whitespace runs to single spaces.
+ * 2. Replaces internal dash/slash runs (`[\p{Pd}−/]+`) bounded by alphanumeric characters
+ *    with one space when at least one adjacent alphanumeric segment has ≥ 2 characters
+ *    (SaferProducts.gov treats dash/slash-joined words as OR clauses, whereas space-separated
+ *    words require AND; keeping 1-char/1-char pairs avoids zero-match cliffs like `A C`).
+ * 3. Rewrites standalone `&` tokens to `and` when accompanied by at least one alphanumeric
+ *    token (SaferProducts.gov returns 0 matches for standalone `&`, while embedded forms
+ *    such as `AT&T` match natively).
  */
-function toSearchTerm(query: string): string {
+export function toSearchTerm(query: string): string {
   const collapsed = query.trim().replace(/\s+/g, ' ');
   if (!collapsed) return '';
-  const tokens = collapsed.split(' ');
-  if (!tokens.includes('&') || !tokens.some((token) => HAS_ALNUM.test(token))) {
-    return collapsed;
+  const separated = replaceInternalSeparators(collapsed);
+  const tokens = separated.split(' ');
+  if (!tokens.includes('&') || !tokens.some((token) => ALNUM.test(token))) {
+    return separated;
   }
   return tokens.map((token) => (token === '&' ? 'and' : token)).join(' ');
 }
 
-/** Normalizes a query into the cache lookup key, sharing entries across `&` and `and`. */
-function toCacheKey(query: string): string {
+/**
+ * Normalizes a query into the cache lookup key, sharing entries across case, whitespace,
+ * dash/slash, and `&`/`and` variants.
+ */
+export function toCacheKey(query: string): string {
   return toSearchTerm(query).toLowerCase();
 }
 
@@ -289,6 +385,7 @@ export function parseReportsCsv(rawCsv: string): IncidentReport[] {
     const manufacturer = optionalText(row[10]);
     const brand = optionalText(row[11]);
     const model = optionalText(row[12]);
+    const upc = optionalText(row[14]);
     const incident_description = cleanText(row[21]);
     const severity = cleanText(row[26]) || 'Unspecified';
     const victim_age = parseVictimAge(row[29]);
@@ -307,6 +404,7 @@ export function parseReportsCsv(rawCsv: string): IncidentReport[] {
       ...(manufacturer ? { manufacturer } : {}),
       ...(brand ? { brand } : {}),
       ...(model ? { model } : {}),
+      ...(upc ? { upc } : {}),
       incident_description,
       severity,
       ...(victim_age ? { victim_age } : {}),
@@ -433,8 +531,8 @@ export class CpscReportsService {
    * another caller's wait.
    */
   search(query: string, ctx: Context): Promise<readonly IncidentReport[]> {
-    const cacheKey = toCacheKey(query);
     const searchTerm = toSearchTerm(query);
+    const cacheKey = searchTerm.toLowerCase();
 
     return this.cache.getOrLoad(
       cacheKey,

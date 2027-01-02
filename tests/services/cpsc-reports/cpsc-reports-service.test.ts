@@ -12,6 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CpscReportsService,
   parseReportsCsv,
+  toCacheKey,
+  toSearchTerm,
 } from '@/services/cpsc-reports/cpsc-reports-service.js';
 
 const EXPECTED_USER_AGENT =
@@ -38,6 +40,7 @@ const ALLOWED_KEYS = new Set([
   'manufacturer',
   'brand',
   'model',
+  'upc',
   'incident_description',
   'severity',
   'victim_age',
@@ -100,6 +103,122 @@ function mockThreeStepRoute(
   });
 }
 
+describe('toSearchTerm / toCacheKey', () => {
+  it('rewrites internal dash/slash runs when an adjacent alnum segment has >= 2 chars, before & -> and', () => {
+    const cases: Array<[input: string, expected: string]> = [
+      ['Fisher-Price', 'Fisher Price'],
+      ['Fisher–Price', 'Fisher Price'],
+      ['Fisher—Price', 'Fisher Price'],
+      ['Fisher−Price', 'Fisher Price'],
+      ['Fisher--Price', 'Fisher Price'],
+      ['Fisher/-Price', 'Fisher Price'],
+      ['RF28R7351SR/AA', 'RF28R7351SR AA'],
+      ['RF28R7351SR//AA', 'RF28R7351SR AA'],
+      ['e-bike', 'e bike'],
+      ['T-shirt', 'T shirt'],
+      ['O-ring', 'O ring'],
+      ['3-in-1', '3 in 1'],
+      ['3-in-1-crib', '3 in 1 crib'],
+      ['840-191-603723', '840 191 603723'],
+      ['Fisher-Price & Co', 'Fisher Price and Co'],
+      ['  Fisher-Price   &   Co  ', 'Fisher Price and Co'],
+      ['Black-and-Decker', 'Black and Decker'],
+      ['A/C-unit', 'A/C unit'],
+      ['unit-A/C', 'unit A/C'],
+      ['1/2-inch', '1/2 inch'],
+      ['AT&T-wireless', 'AT&T wireless'],
+      ['(Fisher-Price)', '(Fisher Price)'],
+      ['---foo-bar---', '---foo bar---'],
+      ['Café-Crème', 'Café Crème'],
+      ['\u{1D400}\u{1D401}/\u{1D402}', '\u{1D400}\u{1D401} \u{1D402}'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(toSearchTerm(input), input).toBe(expected);
+    }
+
+    // Preserved without collapsing to empty or altering 1-char/1-char pairs.
+    const unchanged = [
+      '-',
+      '/',
+      '---',
+      '-foo',
+      'foo/',
+      'foo- bar',
+      'foo -bar',
+      'AT&T',
+      'A/C',
+      'N/A',
+      '1/2',
+      '3-D',
+      '&',
+      '& -',
+      '\u{1D400}/\u{1D401}', // non-BMP 1-char/1-char surrogate pair stays intact
+    ];
+    for (const input of unchanged) {
+      expect(toSearchTerm(input), input).toBe(input);
+    }
+    expect(toSearchTerm('')).toBe('');
+    expect(toSearchTerm('   \t\r\n  ')).toBe('');
+
+    // Cache key shares entries across case, whitespace, dash/slash, and & variants.
+    const fpKey = toCacheKey('Fisher Price');
+    for (const variant of [
+      'Fisher-Price',
+      'FISHER–PRICE',
+      'fisher—price',
+      'Fisher--Price',
+      '  Fisher/Price  ',
+    ]) {
+      expect(toCacheKey(variant), variant).toBe(fpKey);
+    }
+    expect(toCacheKey('Fisher-Price & Co')).toBe(toCacheKey('fisher price and co'));
+  });
+
+  it('stays linear across 64x input growth on worst-case separator and line-break shapes', {
+    timeout: 0,
+  }, () => {
+    const timePerCall = (input: string): number => {
+      const calls = Math.max(1, Math.ceil(320_000 / input.length));
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < calls; i++) toSearchTerm(input);
+      const elapsed = process.threadCpuUsage(start);
+      return (elapsed.user + elapsed.system) / 1_000 / calls;
+    };
+
+    const shapes: Array<[name: string, make: (n: number) => string]> = [
+      [
+        'repeated hyphenated terms + trailing newline',
+        (n) => `${'Fisher-Price '.repeat(Math.floor(n / 13))}\ny`,
+      ],
+      ['repeated CRLF whitespace', (n) => '  \r\n'.repeat(Math.floor(n / 4))],
+      ['alternating 1-char and hyphen', (n) => 'a-'.repeat(Math.floor(n / 2))],
+      ['repeated multi-char and multi-dash', (n) => 'aa--'.repeat(Math.floor(n / 4))],
+      ['single long dash run between 1-char segments', (n) => `a${'-'.repeat(n - 2)}b`],
+      [
+        'single long Unicode dash/slash run between 2-char segments',
+        (n) => `aa${'–/—-'.repeat(Math.floor((n - 4) / 4))}bb`,
+      ],
+      ['repeated preserved 1-char/1-char pairs', (n) => 'a/b '.repeat(Math.floor(n / 4))],
+      ['repeated standalone ampersands', (n) => 'a & b '.repeat(Math.floor(n / 6))],
+    ];
+
+    for (const [name, make] of shapes) {
+      const small = make(5_000);
+      const large = make(320_000);
+      timePerCall(small);
+      timePerCall(large);
+      let minRatio = Number.POSITIVE_INFINITY;
+      for (let trial = 0; trial < 3; trial++) {
+        const tSmall = timePerCall(small);
+        const tLarge = timePerCall(large);
+        minRatio = Math.min(minRatio, tLarge / Math.max(tSmall, 0.001));
+        expect(tLarge, name).toBeLessThan(1_000);
+      }
+      expect(minRatio, name).toBeLessThan(256);
+    }
+  });
+});
+
 describe('parseReportsCsv', () => {
   it('parses the headered fixture, decodes entities, maps -1 age, normalizes dates, sorts newest-first, and drops PII', () => {
     const reports = parseReportsCsv(SAMPLE_CSV);
@@ -129,28 +248,32 @@ describe('parseReportsCsv', () => {
       severity: 'No Incident, No Injury',
       victim_age: 'Under 1 year',
     });
+    expect(restNest).not.toHaveProperty('upc');
     expect(restNest).not.toHaveProperty('company_comments');
     expect(restNest).not.toHaveProperty('associated_report_numbers');
 
-    // HTML entity decoding (&#8482; -> ™) and trailing space trimming on brand.
+    // HTML entity decoding (&#8482; -> ™), trailing space trimming on brand, and col 14 UPC.
     const samsung = reports.find((r) => r.report_number === '20240331-EDA3F-2147340044');
     expect(samsung?.product_description).toContain('Family Hub™');
     expect(samsung?.product_description).not.toContain('&#8482;');
     expect(samsung?.brand).toBe('SamSung');
+    expect(samsung?.upc).toBe('887276192352');
 
-    // Associated report numbers preserved when present.
+    // Associated report numbers and submitter-entered non-barcode col 14 UPC preserved.
     const linked = reports.find((r) => r.report_number === '20220424-86644-2147356558');
     expect(linked?.associated_report_numbers).toBe('20210323-B713D-2147365213');
+    expect(linked?.upc).toBe('S/N 07GG43BH602');
 
-    // Blank victim age omitted, not empty string.
+    // Blank victim age and blank UPC omitted, not empty string.
     const noAge = reports.find((r) => r.report_number === '20261112-9EB00-2147305300');
     expect(noAge).not.toHaveProperty('victim_age');
+    expect(noAge).not.toHaveProperty('upc');
 
     // State Government Agency submitter preserved.
     const stateAgency = reports.find((r) => r.report_number === '20250818-B1E94-2147328582');
     expect(stateAgency?.submitter_category).toBe('State Government Agency');
 
-    // Strict PII exclusion: only the 16 allowed keys exist on every report, and excluded
+    // Strict PII exclusion: only the 17 allowed keys exist on every report, and excluded
     // location/serial/sex values from fixture columns never appear in emitted fields.
     for (const report of reports) {
       for (const key of Object.keys(report)) {
@@ -164,9 +287,13 @@ describe('parseReportsCsv', () => {
     expect(serializedRestNest).not.toContain('Female');
 
     const hospitalized = reports.find((r) => r.report_number === '20261106-D52A7-2147305695');
+    expect(hospitalized?.upc).toBe('490070633145');
     expect(JSON.stringify(hospitalized)).not.toContain('91058701452466413178');
     expect(JSON.stringify(hospitalized)).not.toContain('Toledo');
     expect(JSON.stringify(hospitalized)).not.toContain('43612');
+
+    const millieUpc = reports.find((r) => r.report_number === '20260610-428E8-2147317246');
+    expect(millieUpc?.upc).toBe('840191603723');
   });
 
   it('parses recall-first headerless mixed-width CSVs, drops 5-column recall rows, and keeps company comments', () => {
@@ -189,11 +316,17 @@ describe('parseReportsCsv', () => {
     expect(earliest?.company_comments).toMatch(/^The safety and satisfaction of our Members/);
     expect(earliest?.brand).toBe('Peloton');
 
-    // Serial number & PII excluded from recall-first rows as well.
+    // Serial number & PII excluded from recall-first rows while col 14 UPC aligns identically.
     const tread = reports.find((r) => r.report_number === '20210505-A6F27-2147364323');
+    expect(tread).not.toHaveProperty('upc');
     expect(JSON.stringify(tread)).not.toContain('72010A5611173229');
     expect(JSON.stringify(tread)).not.toContain('San Diego');
     expect(JSON.stringify(tread)).not.toContain('92123');
+
+    const naUpc = reports.find((r) => r.report_number === '20250815-ECEEB-2147328638');
+    expect(naUpc?.upc).toBe('n/a');
+    const pastedSerialUpc = reports.find((r) => r.report_number === '20250428-F0FEC-2147331675');
+    expect(pastedSerialUpc?.upc).toBe('RAIDPS211125136');
   });
 
   it('returns an empty list for a recall-only CSV with zero 40-column reports', () => {
@@ -242,15 +375,96 @@ describe('parseReportsCsv', () => {
     expect(parsed[2]).not.toHaveProperty('sent_to_manufacturer_date');
   });
 
-  it('throws retryable upstream_error on transient HTML/unrecognized bodies and non-retryable on drifted CSV headers', () => {
+  it('extracts UPC edge cases verbatim (leading zeros, tabs, spacing, hyphens, entities, free text) while excluding adjacent columns', () => {
+    const header = SAMPLE_CSV.split('\n')[1]!;
+    const makeRow = (id: string, upc: string, adjacentOverrides: Record<number, string> = {}) => {
+      const cols = Array.from({ length: 40 }, () => '');
+      cols[0] = id;
+      cols[1] = '1/1/2026 ';
+      cols[3] = '1/15/2026 ';
+      cols[4] = 'Consumer';
+      cols[5] = 'Test Product';
+      cols[6] = 'Baby';
+      cols[8] = 'Diapers (1512)';
+      cols[13] = 'EXCLUDED-SERIAL-999';
+      cols[14] = upc;
+      cols[15] = '1/1/2025';
+      cols[16] = 'LOT-EXCLUDED';
+      cols[17] = 'Excluded Retailer';
+      cols[18] = 'Excluded State';
+      cols[19] = '2/1/2025';
+      cols[20] = 'Yes';
+      cols[21] = 'Test incident.';
+      cols[22] = 'Excluded City';
+      cols[23] = 'Excluded Region';
+      cols[24] = '99999';
+      cols[25] = 'Excluded Location';
+      cols[26] = 'Incident, No Injury';
+      cols[27] = 'Female';
+      for (const [idx, val] of Object.entries(adjacentOverrides)) {
+        cols[Number(idx)] = val;
+      }
+      return cols.map((c) => `"${c.replaceAll('"', '""')}"`).join(',');
+    };
+
+    const cases: Array<[id: string, raw: string, expected: string | undefined]> = [
+      ['20260101-UPC-01', '075380778160', '075380778160'],
+      ['20260101-UPC-02', '00027084884685', '00027084884685'],
+      ['20260101-UPC-03', '\t746775384814', '746775384814'],
+      ['20260101-UPC-04', '    81000541903 ', '81000541903'],
+      ['20260101-UPC-05', '8 40191 61802 4', '8 40191 61802 4'],
+      ['20260101-UPC-06', '8-87961 88039-7', '8-87961 88039-7'],
+      ['20260101-UPC-07', '705235334226 7467752', '705235334226 7467752'],
+      ['20260101-UPC-08', "490070656793'", "490070656793'"],
+      ['20260101-UPC-09', 'A &amp; B &#8482;', 'A & B ™'],
+      ['20260101-UPC-10', 'Not available ', 'Not available'],
+      ['20260101-UPC-11', '   \t  ', undefined],
+      ['20260101-UPC-12', '', undefined],
+    ];
+
+    const csv = `Disclaimer: test\n${header}\n${cases.map(([id, raw]) => makeRow(id, raw)).join('\n')}\n`;
+    const parsed = parseReportsCsv(csv);
+    expect(parsed).toHaveLength(cases.length);
+
+    for (const [id, _raw, expected] of cases) {
+      const report = parsed.find((r) => r.report_number === id);
+      expect(report, id).toBeDefined();
+      if (expected === undefined) {
+        expect(report, id).not.toHaveProperty('upc');
+      } else {
+        expect(report?.upc, id).toBe(expected);
+      }
+      for (const key of Object.keys(report!)) {
+        expect(ALLOWED_KEYS.has(key), `unexpected key ${key}`).toBe(true);
+      }
+      const serialized = JSON.stringify(report);
+      for (const excluded of [
+        'EXCLUDED-SERIAL-999',
+        'LOT-EXCLUDED',
+        'Excluded Retailer',
+        'Excluded State',
+        'Excluded City',
+        'Excluded Region',
+        '99999',
+        'Excluded Location',
+        'Female',
+      ]) {
+        expect(serialized).not.toContain(excluded);
+      }
+    }
+  });
+
+  it('throws retryable upstream_error on transient HTML/unrecognized bodies and non-retryable on drifted CSV headers including column 14 UPC', () => {
     const header = SAMPLE_CSV.split('\n')[1]!;
     const driftedHeader = header.replace('(Primary) Victim Severity', 'Severity Renamed');
+    const driftedUpcHeader = header.replace(',UPC,', ',Barcode,');
     const widenedHeader = `${header},Extra Column`;
 
     for (const [bad, expectedRetryable] of [
       ['<!DOCTYPE html><html><body>Error</body></html>', true],
       ['Service Temporarily Unavailable', true],
       [`Disclaimer: text\n${driftedHeader}\n`, false],
+      [`Disclaimer: text\n${driftedUpcHeader}\n`, false],
       [`Disclaimer: text\n${widenedHeader}\n`, false],
     ] as const) {
       let caught: unknown;
@@ -358,6 +572,77 @@ describe('CpscReportsService', () => {
     );
   });
 
+  it('normalizes internal dashes and slashes into spaces when an adjacent segment has >= 2 chars and shares cache entries', async () => {
+    mockThreeStepRoute(mockFetch, SAMPLE_CSV);
+
+    // Hyphenated, Unicode-dashed, repeated-dash, and spaced forms share ONE cache entry.
+    const fp = await service.search('Fisher-Price', ctx);
+    expect(fp).toHaveLength(12);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(String(mockFetch.mock.calls[0]?.[0])).toBe(
+      'https://www.saferproducts.gov/PublicSearch?Term=Fisher%20Price&handler=TermClick',
+    );
+
+    for (const equivalent of [
+      'Fisher–Price', // U+2013 en-dash
+      'Fisher—Price', // U+2014 em-dash
+      'Fisher−Price', // U+2212 minus sign
+      'Fisher--Price',
+      'Fisher/Price',
+      'Fisher Price',
+      '  fisher-price  ',
+    ]) {
+      const hit = await service.search(equivalent, ctx);
+      expect(hit, equivalent).toBe(fp);
+    }
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+
+    // Slashed and double-slashed model numbers share cache with spaced variant.
+    const rf = await service.search('RF28R7351SR/AA', ctx);
+    expect(mockFetch).toHaveBeenCalledTimes(6);
+    expect(String(mockFetch.mock.calls[3]?.[0])).toBe(
+      'https://www.saferproducts.gov/PublicSearch?Term=RF28R7351SR%20AA&handler=TermClick',
+    );
+    expect(await service.search('RF28R7351SR//AA', ctx)).toBe(rf);
+    expect(await service.search('RF28R7351SR AA', ctx)).toBe(rf);
+    expect(mockFetch).toHaveBeenCalledTimes(6);
+
+    // Remaining rewritten shapes (1-char adjacent to >=2-char, chained, numeric, combined with &).
+    const rewrittenCases: Array<[input: string, expectedTerm: string]> = [
+      ['e-bike', 'e bike'],
+      ['T-shirt', 'T shirt'],
+      ['O-ring', 'O ring'],
+      ['3-in-1', '3 in 1'],
+      ['840-191-603723', '840 191 603723'],
+      ['Fisher-Price & Co', 'Fisher Price and Co'],
+      ['A/C-unit', 'A/C unit'],
+      ['1/2-inch', '1/2 inch'],
+      ['AT&T-wireless', 'AT&T wireless'],
+    ];
+    let expectedCalls = 6;
+    for (const [input, expectedTerm] of rewrittenCases) {
+      await service.search(input, ctx);
+      expect(String(mockFetch.mock.calls[expectedCalls]?.[0]), input).toBe(
+        `https://www.saferproducts.gov/PublicSearch?Term=${encodeURIComponent(expectedTerm)}&handler=TermClick`,
+      );
+      expectedCalls += 3;
+    }
+
+    // Combined & + dash variant shares cache with spaced "and" form.
+    await service.search('Fisher Price and Co', ctx);
+    expect(mockFetch).toHaveBeenCalledTimes(expectedCalls);
+
+    // Preserved inputs: separator-only, leading/trailing separators, embedded &, and 1-char/1-char pairs.
+    const preservedCases = ['-', '/', '---', '-foo', 'foo/', 'AT&T', 'A/C', 'N/A', '1/2', '3-D'];
+    for (const input of preservedCases) {
+      await service.search(input, ctx);
+      expect(String(mockFetch.mock.calls[expectedCalls]?.[0]), input).toBe(
+        `https://www.saferproducts.gov/PublicSearch?Term=${encodeURIComponent(input)}&handler=TermClick`,
+      );
+      expectedCalls += 3;
+    }
+  });
+
   it('extracts .AspNetCore.Session when multiple Set-Cookie headers or a get()-only stub are returned', async () => {
     mockFetch.mockImplementation((url: string) => {
       if (url.includes('/PublicSearch?Term=')) {
@@ -449,16 +734,21 @@ describe('CpscReportsService', () => {
     },
   );
 
-  it('fails fast in 3 fetches (1 pass, zero retries) on drifted 40-column CSV header', async () => {
+  it('fails fast in 3 fetches (1 pass, zero retries) on drifted 40-column CSV header including column 14 UPC', async () => {
     const header = SAMPLE_CSV.split('\n')[1]!;
-    const driftedHeader = header.replace('(Primary) Victim Severity', 'Severity Renamed');
-    mockThreeStepRoute(mockFetch, `Disclaimer: test\n${driftedHeader}\n`);
+    for (const [query, driftedHeader] of [
+      ['drifted-header', header.replace('(Primary) Victim Severity', 'Severity Renamed')],
+      ['drifted-upc-header', header.replace(',UPC,', ',Barcode,')],
+    ] as const) {
+      mockFetch.mockClear();
+      mockThreeStepRoute(mockFetch, `Disclaimer: test\n${driftedHeader}\n`);
 
-    const err = await service.search('drifted-header', ctx).catch((e) => e);
-    expect(err).toBeInstanceOf(McpError);
-    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(err.data).toMatchObject({ reason: 'upstream_error', retryable: false });
-    expect(mockFetch).toHaveBeenCalledTimes(3);
+      const err = await service.search(query, ctx).catch((e) => e);
+      expect(err, query).toBeInstanceOf(McpError);
+      expect(err.code, query).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(err.data, query).toMatchObject({ reason: 'upstream_error', retryable: false });
+      expect(mockFetch, query).toHaveBeenCalledTimes(3);
+    }
   });
 
   it.each([408, 429, 503] as const)(

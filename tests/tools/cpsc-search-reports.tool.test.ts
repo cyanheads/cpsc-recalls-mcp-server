@@ -190,6 +190,87 @@ describe('cpsc_search_reports', () => {
       });
     });
 
+    it('normalizes hyphenated and slashed queries for search/cache while echoing caller query in effectiveQuery and zero-match notices', async () => {
+      const mockFetch = mockThreeStepFetch(SAMPLE_CSV);
+      vi.stubGlobal('fetch', mockFetch);
+
+      const hyphenRes = await runToolContract(cpscSearchReports, { query: '  Fisher-Price  ' });
+      expect(hyphenRes.isError).toBeFalsy();
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(String(mockFetch.mock.calls[0]?.[0])).toContain('Term=Fisher%20Price');
+      expect(hyphenRes.structuredContent).toMatchObject({
+        total_found: 12,
+        effectiveQuery: 'query="Fisher-Price"',
+      });
+
+      // Spaced and Unicode-dashed variants reuse the cached result (0 extra fetches).
+      const spacedRes = await runToolContract(cpscSearchReports, { query: 'Fisher Price' });
+      expect(spacedRes.isError).toBeFalsy();
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(spacedRes.structuredContent).toMatchObject({
+        total_found: 12,
+        effectiveQuery: 'query="Fisher Price"',
+      });
+
+      // Zero-match local filter notice echoes the caller's collapsed query verbatim.
+      const filteredEmpty = await runToolContract(cpscSearchReports, {
+        query: '  Fisher-Price  ',
+        severity: 'Death',
+      });
+      expect(filteredEmpty.isError).toBeFalsy();
+      expect(filteredEmpty.structuredContent).toMatchObject({
+        total_found: 0,
+        effectiveQuery: 'query="Fisher-Price" AND severity="Death"',
+        notice: expect.stringContaining('12 reports matched "Fisher-Price"'),
+      });
+
+      // Upstream zero-match notice also echoes the caller's slashed query verbatim.
+      vi.stubGlobal(
+        'fetch',
+        mockThreeStepFetch(
+          SAMPLE_CSV,
+          '<html><body><h2>Your search did not match any documents.</h2></body></html>',
+        ),
+      );
+      initCpscReportsService();
+      const upstreamEmpty = await runToolContract(cpscSearchReports, { query: 'RF28R7351SR/AA' });
+      expect(upstreamEmpty.isError).toBeFalsy();
+      expect(upstreamEmpty.structuredContent).toMatchObject({
+        total_found: 0,
+        effectiveQuery: 'query="RF28R7351SR/AA"',
+        notice: expect.stringContaining('matched "RF28R7351SR/AA"'),
+      });
+    });
+
+    it('returns submitted UPC values on both structuredContent and content[] for headered and recall-first exports', async () => {
+      vi.stubGlobal('fetch', mockThreeStepFetch(SAMPLE_CSV));
+      const headered = await runToolContract(cpscSearchReports, {
+        query: 'Millie Moon',
+        limit: 20,
+      });
+      expect(headered.isError).toBeFalsy();
+      const headeredSc = headered.structuredContent as { reports: IncidentReport[] };
+      const withUpc = headeredSc.reports.find(
+        (r) => r.report_number === '20260610-428E8-2147317246',
+      );
+      const withoutUpc = headeredSc.reports.find(
+        (r) => r.report_number === '20261112-9EB00-2147305300',
+      );
+      expect(withUpc?.upc).toBe('840191603723');
+      expect(withoutUpc).not.toHaveProperty('upc');
+      expect(contentText(headered)).toContain('**UPC (unverified):** 840191603723');
+
+      initCpscReportsService();
+      vi.stubGlobal('fetch', mockThreeStepFetch(RECALL_FIRST_CSV));
+      const recallFirst = await runToolContract(cpscSearchReports, { query: 'Peloton', limit: 20 });
+      expect(recallFirst.isError).toBeFalsy();
+      const rfSc = recallFirst.structuredContent as { reports: IncidentReport[] };
+      expect(rfSc.reports.find((r) => r.report_number === '20250428-F0FEC-2147331675')?.upc).toBe(
+        'RAIDPS211125136',
+      );
+      expect(contentText(recallFirst)).toContain('**UPC (unverified):** RAIDPS211125136');
+    });
+
     it('filters by Injury umbrella vs exact severity category and updates aggregates accordingly', async () => {
       vi.stubGlobal('fetch', mockThreeStepFetch(SAMPLE_CSV));
 
@@ -462,19 +543,54 @@ describe('cpsc_search_reports', () => {
       expect(contentText(res)).toContain('Retry in a few seconds');
     });
 
-    it('preserves retryable: false on deterministic HTTP 404 failures without retrying', async () => {
+    it('preserves retryable: false with a non-retryable recovery hint on deterministic HTTP 404 and drifted CSV headers', async () => {
       const mockFetch = vi.fn().mockResolvedValue(new Response('Not Found', { status: 404 }));
       vi.stubGlobal('fetch', mockFetch);
 
-      const res = await runToolContract(cpscSearchReports, { query: 'missing-route' });
-      expect(res.isError).toBe(true);
+      const res404 = await runToolContract(cpscSearchReports, { query: 'missing-route' });
+      expect(res404.isError).toBe(true);
       expect(mockFetch).toHaveBeenCalledTimes(1);
-      expect(res.structuredContent).toMatchObject({
+      expect(res404.structuredContent).toMatchObject({
         error: {
           code: JsonRpcErrorCode.ServiceUnavailable,
-          data: { reason: 'upstream_error', retryable: false },
+          data: {
+            reason: 'upstream_error',
+            retryable: false,
+            recovery: { hint: expect.stringContaining('Do not retry') },
+          },
         },
       });
+      const hint404 = (
+        res404.structuredContent as { error: { data: { recovery: { hint: string } } } }
+      ).error.data.recovery.hint;
+      expect(hint404).not.toContain('Retry in a few seconds');
+      expect(hint404).toContain('cpsc_search_recalls');
+      const text404 = contentText(res404);
+      expect(text404).toContain('Do not retry');
+      expect(text404).toContain('not retryable');
+      expect(text404).not.toContain('Retry in a few seconds');
+
+      // Drifted column-14 UPC header also emits retryable: false with non-retryable recovery hint.
+      initCpscReportsService();
+      const header = SAMPLE_CSV.split('\n')[1]!;
+      const driftedCsv = `Disclaimer: test\n${header.replace(',UPC,', ',Barcode,')}\n`;
+      vi.stubGlobal('fetch', mockThreeStepFetch(driftedCsv));
+
+      const resDrift = await runToolContract(cpscSearchReports, { query: 'header-drift' });
+      expect(resDrift.isError).toBe(true);
+      expect(resDrift.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            reason: 'upstream_error',
+            retryable: false,
+            recovery: { hint: expect.stringContaining('Do not retry') },
+          },
+        },
+      });
+      const textDrift = contentText(resDrift);
+      expect(textDrift).toContain('Do not retry');
+      expect(textDrift).not.toContain('Retry in a few seconds');
     });
 
     it('returns RequestCancelled when the caller signal aborts mid-request', async () => {
@@ -518,6 +634,7 @@ describe('cpsc_search_reports', () => {
         manufacturer: 'Acme Corp',
         brand: 'Acme',
         model: 'WX-900',
+        upc: '075380778160',
         incident_description: 'Unit sparked during normal use.',
         severity: 'Injury - Seen by Medical Professional',
         victim_age: 'Under 1 year',
@@ -561,6 +678,7 @@ describe('cpsc_search_reports', () => {
         '2025-06-25',
         'Acme Corp',
         'WX-900',
+        '**UPC (unverified):** 075380778160',
         'Under 1 year',
         'We are investigating this report.',
         '20250101-ASSOC-99',
@@ -569,7 +687,43 @@ describe('cpsc_search_reports', () => {
       ]) {
         expect(rendered).toContain(expected);
       }
+      expect(rendered.match(/\*\*UPC \(unverified\):\*\*/g)).toHaveLength(1);
       expect(rendered).not.toContain('undefined');
+    });
+
+    it('escapes Markdown-unsafe characters in upc identically under CommonMark and GFM', () => {
+      const unsafeUpc = '*8-40191_603723* [check] `code`\n- item';
+      const parsed = cpscSearchReports.output.parse({
+        reports: [makeReport(1, { upc: unsafeUpc })],
+        total_found: 1,
+        counts_by_severity: [{ severity: 'Incident, No Injury', reports: 1 }],
+        counts_by_year: [{ year: '2025', reports: 1 }],
+        truncated: false,
+        offset: 0,
+        has_more: false,
+        disclaimer: `${VERBATIM_DISCLAIMER} ${NON_RATE_CAVEAT}`,
+        cpsc_jurisdiction: EXPECTED_JURISDICTION,
+        source_note: 'Public incident reports.',
+      });
+
+      const markdownText = cpscSearchReports.format!(parsed)
+        .map((b) => (b.type === 'text' ? b.text : ''))
+        .join('');
+
+      const commonMarkHtml = new MarkdownIt('commonmark').render(markdownText);
+      const gfmRenderedHtml = micromark(markdownText, {
+        extensions: [gfm()],
+        htmlExtensions: [gfmHtml()],
+      });
+
+      for (const html of [commonMarkHtml, gfmRenderedHtml]) {
+        expect(html).not.toContain('<em>');
+        expect(html).not.toContain('<code>');
+        expect(html).not.toContain('<ul>');
+        expect(html).toContain('<strong>UPC (unverified):</strong>');
+        expect(html).toContain('*8-40191_603723* [check] `code`');
+        expect(html).toContain('- item');
+      }
     });
 
     it('escapes [REDACTED], leading -, and URLs inside blockquotes without lazy continuation', () => {
@@ -695,6 +849,21 @@ describe('cpsc_search_reports', () => {
       expect(cpscSearchReports.description).toContain(
         'CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.',
       );
+
+      const inputProps = z.toJSONSchema(cpscSearchReports.input).properties as Record<
+        string,
+        { description?: string }
+      >;
+      expect(inputProps.query?.description).toContain('every word must match');
+
+      const reportProps = (
+        z.toJSONSchema(cpscSearchReports.output).properties as {
+          reports: { items: { properties: Record<string, { description?: string }> } };
+        }
+      ).reports.items.properties;
+      expect(reportProps.upc?.description).toContain('Unverified');
+      expect(reportProps.upc?.description).toContain('cpsc_search_recalls.upc');
+      expect(reportProps.upc?.description).toContain('6–14 digit');
 
       const source = readFileSync(
         new URL(

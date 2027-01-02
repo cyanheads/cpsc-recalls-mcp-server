@@ -20,13 +20,17 @@ import {
 const JURISDICTION =
   'CPSC covers consumer products — toys, electronics, furniture, appliances, tools, clothing — including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks. Food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.';
 
-/** Verbatim 16 CFR 1102.42 SaferProducts.gov accuracy disclaimer plus non-rate/non-defect caveat. */
+/** The disclaimer as the SaferProducts.gov export words it (16 CFR 1102.42 requires one), plus a non-rate/non-defect caveat. */
 const DISCLAIMER =
   'CPSC does not guarantee the accuracy, completeness, or adequacy of the contents of the Publicly Available Consumer Product Safety Information Database on SaferProducts.gov, particularly with respect to information submitted by people outside of CPSC. Report counts are not an injury rate, recall, or proof of a product defect.';
 
 /** Provenance note explaining the unverified nature of public incident reports. */
 const SOURCE_NOTE =
   'Public consumer incident reports from SaferProducts.gov (CPSC Publicly Available Consumer Product Safety Information Database), with HTML character references decoded to plain text. Reports are unverified submissions from consumers, healthcare professionals, and public agencies, plus optional manufacturer comments, and do not carry direct public report links in the export. Check cpsc_search_recalls to see whether CPSC has issued an official recall.';
+
+/** Recovery hint override for deterministic, non-retryable SaferProducts.gov failures. */
+const NON_RETRYABLE_UPSTREAM_HINT =
+  'Do not retry this request unchanged — SaferProducts.gov returned a non-retryable error or unrecognized export layout. Check the message details or search official recalls with cpsc_search_recalls instead.';
 
 /** Most reports one page holds; a larger `limit` is served as this many when clamping is on. */
 const PAGE_CEILING = 200;
@@ -60,6 +64,12 @@ const reportSchema = z
       .describe('Manufacturer, importer, or private labeler name. Omitted when absent.'),
     brand: z.string().optional().describe('Product brand name. Omitted when absent.'),
     model: z.string().optional().describe('Product model name or number. Omitted when absent.'),
+    upc: z
+      .string()
+      .optional()
+      .describe(
+        'Unverified product UPC as submitted (may hold a barcode, free text, or non-UPC entry). Omitted when absent. Pass a single 6–14 digit barcode (optional single spaces or hyphens) to cpsc_search_recalls.upc to check official recalls.',
+      ),
     incident_description: z
       .string()
       .describe('Unverified incident narrative submitted to SaferProducts.gov.'),
@@ -190,6 +200,9 @@ function renderReportBlock(r: ReportRow): string {
   if (r.model) {
     lines.push(`**Model:** ${md(r.model)}`);
   }
+  if (r.upc) {
+    lines.push(`**UPC (unverified):** ${md(r.upc)}`);
+  }
   if (r.associated_report_numbers) {
     lines.push(`**Associated reports:** ${md(r.associated_report_numbers)}`);
   }
@@ -229,7 +242,7 @@ export function createCpscSearchReports(clampLimits: boolean) {
         .min(1, 'Enter a product, brand, or model term to search.')
         .max(200)
         .describe(
-          'Product, brand, or model terms to search for on SaferProducts.gov, e.g. "RestNest", "Millie Moon", "Samsung refrigerator".',
+          'Product, brand, or model terms to search for on SaferProducts.gov — every word must match, e.g. "RestNest", "Millie Moon", "Samsung refrigerator", "Fisher-Price".',
         ),
       date_start: z
         .union([z.literal(''), z.iso.date().describe('ISO 8601 date: "YYYY-MM-DD".')])
@@ -376,7 +389,7 @@ export function createCpscSearchReports(clampLimits: boolean) {
           'upstream_error',
           detail,
           err instanceof McpError && err.data?.retryable === false
-            ? { retryable: false }
+            ? { retryable: false, recovery: { hint: NON_RETRYABLE_UPSTREAM_HINT } }
             : undefined,
           { cause: err },
         );

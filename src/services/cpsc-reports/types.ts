@@ -46,5 +46,6 @@ export interface IncidentReport {
   sent_to_manufacturer_date?: string;
   severity: string;
   submitter_category: string;
+  upc?: string;
   victim_age?: string;
 }
