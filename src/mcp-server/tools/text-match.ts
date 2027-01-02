@@ -45,8 +45,11 @@ const CURLY_DOUBLE_QUOTES = /[“”]/g;
 /** Standalone `&` bounded by start/end or whitespace (preserves attached forms like `H&M`). */
 const STANDALONE_AMPERSAND = /(^|\s)&(?=\s|$)/g;
 
-/** Matches any Unicode letter or number so punctuation-only tokens can be distinguished. */
-const HAS_ALNUM = /[\p{L}\p{N}]/u;
+/** Matches any Unicode letter or number (for punctuation-only checks, dashes, and word boundaries). */
+const WORD_CHAR = /[\p{L}\p{N}]/u;
+
+/** Matches any Unicode letter (at least one side of a qualifying internal dash must be a letter). */
+const LETTER = /\p{L}/u;
 
 /** Separators for splitting a filter value into candidate fragments sent upstream. */
 const UPSTREAM_SPLIT = /[\s'‘’"“”[\]®™©\p{Pd}−]+/u;
@@ -149,7 +152,7 @@ export function tokenizeSearchQuery(query: string): string[] {
   const stripped = stripQueryQuotes(foldBase(query)).trim();
   if (!stripped) return [];
   const rawTokens = stripped.split(/\s+/);
-  if (rawTokens.includes('&') && !rawTokens.some((token) => HAS_ALNUM.test(token))) {
+  if (rawTokens.includes('&') && !rawTokens.some((token) => WORD_CHAR.test(token))) {
     return [];
   }
   return rawTokens.map((token) => (token === '&' ? 'and' : token));
@@ -165,8 +168,109 @@ export function isBlankOrHasSearchWords(value: string): boolean {
 }
 
 /**
+ * Builds the spaced (`-` → `' '`) and joined (`-` → `''`) respellings of a normalized word
+ * when it contains at least one qualifying internal dash: `-` immediately between two
+ * `[\p{L}\p{N}]` code points with at least one `\p{L}`. Non-qualifying dashes stay literal.
+ * Returns `undefined` when no dash qualifies.
+ */
+function respelledDashVariants(word: string): { joined: string; spaced: string } | undefined {
+  if (!word.includes('-')) return undefined;
+  const chars = Array.from(word);
+  let hasQualifying = false;
+  const spacedParts: string[] = [];
+  const joinedParts: string[] = [];
+
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i] ?? '';
+    if (ch === '-' && i > 0 && i < chars.length - 1) {
+      const prev = chars[i - 1] ?? '';
+      const next = chars[i + 1] ?? '';
+      if (
+        WORD_CHAR.test(prev) &&
+        WORD_CHAR.test(next) &&
+        (LETTER.test(prev) || LETTER.test(next))
+      ) {
+        hasQualifying = true;
+        spacedParts.push(' ');
+        continue;
+      }
+    }
+    spacedParts.push(ch);
+    joinedParts.push(ch);
+  }
+
+  return hasQualifying ? { joined: joinedParts.join(''), spaced: spacedParts.join('') } : undefined;
+}
+
+/** True when `idx` sits at the start of `text` or right after a non-`[\p{L}\p{N}]` code point. */
+function isWordBoundaryBefore(text: string, idx: number): boolean {
+  if (idx === 0) return true;
+  const prevCode = text.charCodeAt(idx - 1);
+  const prevChar =
+    prevCode >= 0xdc00 &&
+    prevCode <= 0xdfff &&
+    idx >= 2 &&
+    text.charCodeAt(idx - 2) >= 0xd800 &&
+    text.charCodeAt(idx - 2) <= 0xdbff
+      ? text.slice(idx - 2, idx)
+      : text.slice(idx - 1, idx);
+  return !WORD_CHAR.test(prevChar);
+}
+
+/** Linear-time KMP fallback after a first `indexOf` hit fails the word-boundary check. */
+function kmpIncludesAtWordBoundary(haystack: string, needle: string, start: number): boolean {
+  const m = needle.length;
+  const lps = new Int32Array(m);
+  for (let i = 1, len = 0; i < m; ) {
+    if (needle.charCodeAt(i) === needle.charCodeAt(len)) {
+      lps[i++] = ++len;
+    } else if (len > 0) {
+      len = lps[len - 1] ?? 0;
+    } else {
+      i++;
+    }
+  }
+  for (let i = start, j = 0; i < haystack.length; ) {
+    if (haystack.charCodeAt(i) === needle.charCodeAt(j)) {
+      i++;
+      j++;
+      if (j === m) {
+        if (isWordBoundaryBefore(haystack, i - m)) return true;
+        j = lps[j - 1] ?? 0;
+      }
+    } else if (j > 0) {
+      j = lps[j - 1] ?? 0;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
+/** True when `needle` appears in `haystack` starting at a word boundary, in O(|haystack| + |needle|) time. */
+function includesAtWordBoundary(haystack: string, needle: string): boolean {
+  const first = haystack.indexOf(needle);
+  if (first === -1) return false;
+  if (isWordBoundaryBefore(haystack, first)) return true;
+  return kmpIncludesAtWordBoundary(haystack, needle, first + 1);
+}
+
+/** True when `word` matches literally or (for qualifying internal dashes) spaced/joined at a word boundary. */
+function matchesWord(haystack: string, word: string): boolean {
+  if (haystack.includes(word)) return true;
+  const variants = respelledDashVariants(word);
+  if (!variants) return false;
+  return (
+    includesAtWordBoundary(haystack, variants.spaced) ||
+    includesAtWordBoundary(haystack, variants.joined)
+  );
+}
+
+/**
  * True when every normalized query word appears somewhere across `fields` (words may land
- * in different entries).
+ * in different entries). Words with qualifying internal dashes (`[\p{L}\p{N}]-[\p{L}\p{N}]`
+ * with at least one `\p{L}`) also match spaced or joined forms starting at a word boundary,
+ * never crossing the `'\n'` separator between entries.
  */
 export function matchesNormalizedWords(
   fields: ReadonlyArray<string | null | undefined>,
@@ -174,7 +278,7 @@ export function matchesNormalizedWords(
 ): boolean {
   if (words.length === 0) return true;
   const haystack = normalizeMatchText(fields.filter((f): f is string => Boolean(f)).join('\n'));
-  return words.every((word) => haystack.includes(word));
+  return words.every((word) => matchesWord(haystack, word));
 }
 
 /** URL-encoded byte length of `fragment` as a query parameter value. */

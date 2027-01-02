@@ -16,6 +16,7 @@ import {
   tokenizeCountryWords,
   tokenizeSearchQuery,
 } from '@/mcp-server/tools/text-match.js';
+import { timeAcrossSizes } from '../linear-time.js';
 
 describe('text normalization and word matching', () => {
   it('folds apostrophes, marks, accents, special Latin letters, dashes, quotes, and standalone &', () => {
@@ -100,6 +101,169 @@ describe('text normalization and word matching', () => {
     );
     expect(matchesNormalizedWords(['ROGAŠKA'], tokenizeSearchQuery('Rogaska'))).toBe(true);
   });
+
+  it('matches qualifying hyphenated words against literal, spaced, and joined forms at word boundaries', () => {
+    // bed-rail and Unicode dash variants match literal, spaced, and joined, not separated or across fields.
+    for (const query of ['bed-rail', 'bed–rail', 'bed—rail', '"bed-rail"']) {
+      const words = tokenizeSearchQuery(query);
+      expect(matchesNormalizedWords(['Portable Bed-Rail'], words), `${query} literal`).toBe(true);
+      expect(matchesNormalizedWords(['Portable Bed Rail'], words), `${query} spaced`).toBe(true);
+      expect(matchesNormalizedWords(['Bed rail for toddlers'], words), `${query} start`).toBe(true);
+      expect(matchesNormalizedWords(['Toddler Bedrail'], words), `${query} joined`).toBe(true);
+      expect(matchesNormalizedWords(['Bedrail'], words), `${query} joined start`).toBe(true);
+      expect(matchesNormalizedWords(['Portable Bed Safety Rail'], words), `${query} sep`).toBe(
+        false,
+      );
+      expect(matchesNormalizedWords(['My Bed', 'Safety Rail'], words), `${query} newline`).toBe(
+        false,
+      );
+      expect(matchesNormalizedWords(['Bed', 'Rail'], words), `${query} adjacent fields`).toBe(
+        false,
+      );
+      expect(matchesNormalizedWords(['Flatbed Rail'], words), `${query} mid-word spaced`).toBe(
+        false,
+      );
+      expect(matchesNormalizedWords(['Flatbedrail'], words), `${query} mid-word joined`).toBe(
+        false,
+      );
+    }
+
+    // t-shirt matches literal, spaced, joined (including plurals) and excludes sweatshirt.
+    const tshirt = tokenizeSearchQuery('t-shirt');
+    expect(matchesNormalizedWords(['Cotton T-Shirt'], tshirt)).toBe(true);
+    expect(matchesNormalizedWords(['Cotton T Shirt'], tshirt)).toBe(true);
+    expect(matchesNormalizedWords(['Cotton TShirt'], tshirt)).toBe(true);
+    expect(matchesNormalizedWords(['Cotton TShirts'], tshirt)).toBe(true);
+    expect(matchesNormalizedWords(['Cotton Sweatshirt'], tshirt)).toBe(false);
+    expect(matchesNormalizedWords(['Sweatshirt and TShirt'], tshirt)).toBe(true);
+    expect(matchesNormalizedWords(['Sweatshirt', 'TShirt'], tshirt)).toBe(true);
+
+    // wi-fi matches literal, spaced, and joined at word boundaries (not mid-word or split).
+    const wifi = tokenizeSearchQuery('wi-fi');
+    expect(matchesNormalizedWords(['WiOn Indoor In-wall Wi-Fi Switches'], wifi)).toBe(true);
+    expect(matchesNormalizedWords(['Smart Wi Fi Switch'], wifi)).toBe(true);
+    expect(matchesNormalizedWords(['Emerson Branded Sensi WiFi thermostats'], wifi)).toBe(true);
+    expect(matchesNormalizedWords(['Wifi/Wifi0306 Magnetic Games'], wifi)).toBe(true);
+    expect(matchesNormalizedWords(['Emerson branded SensiWiFi thermostats'], wifi)).toBe(false);
+    expect(matchesNormalizedWords(['Toy with a smooth finish'], wifi)).toBe(false);
+
+    // Mixed letter/digit and multi-dash compounds.
+    expect(matchesNormalizedWords(['3 in 1 High Chair'], tokenizeSearchQuery('3-in-1'))).toBe(true);
+    expect(matchesNormalizedWords(['3in1 High Chair'], tokenizeSearchQuery('3-in-1'))).toBe(true);
+    expect(matchesNormalizedWords(['13in1 Tool'], tokenizeSearchQuery('3-in-1'))).toBe(false);
+    expect(matchesNormalizedWords(['23 in 1 Tool'], tokenizeSearchQuery('3-in-1'))).toBe(false);
+    expect(matchesNormalizedWords(['10 Inch Fan'], tokenizeSearchQuery('10-inch'))).toBe(true);
+    expect(matchesNormalizedWords(['10inch Fan'], tokenizeSearchQuery('10-inch'))).toBe(true);
+    expect(matchesNormalizedWords(['110 inch Fan'], tokenizeSearchQuery('10-inch'))).toBe(false);
+    expect(matchesNormalizedWords(['Lectric eBikes'], tokenizeSearchQuery('e-bike'))).toBe(true);
+    expect(matchesNormalizedWords(['Electric (ebikes)'], tokenizeSearchQuery('e-bike'))).toBe(true);
+    expect(matchesNormalizedWords(['E Bike Charger'], tokenizeSearchQuery('e-bike'))).toBe(true);
+    expect(matchesNormalizedWords(['Somebike'], tokenizeSearchQuery('e-bike'))).toBe(false);
+    expect(matchesNormalizedWords(['Plug In Heater'], tokenizeSearchQuery('plug-in'))).toBe(true);
+    expect(matchesNormalizedWords(['Plugin Heater'], tokenizeSearchQuery('plug-in'))).toBe(true);
+    expect(matchesNormalizedWords(['All In One Printer'], tokenizeSearchQuery('all-in-one'))).toBe(
+      true,
+    );
+    expect(matchesNormalizedWords(['Allinone Printer'], tokenizeSearchQuery('all-in-one'))).toBe(
+      true,
+    );
+    expect(
+      matchesNormalizedWords(
+        ['Portable Air Conditioners'],
+        tokenizeSearchQuery('air-conditioners'),
+      ),
+    ).toBe(true);
+    expect(
+      matchesNormalizedWords(['General Electric'], tokenizeSearchQuery('General-Electric')),
+    ).toBe(true);
+
+    // Consecutive 1-character segments, mixed qualifying + digit-digit dashes, and combined folding.
+    expect(matchesNormalizedWords(['a a a'], tokenizeSearchQuery('a-a-a'))).toBe(true);
+    expect(matchesNormalizedWords(['aaa'], tokenizeSearchQuery('a-a-a'))).toBe(true);
+    expect(matchesNormalizedWords(['10-20 inch saw'], tokenizeSearchQuery('10-20-inch'))).toBe(
+      true,
+    );
+    expect(matchesNormalizedWords(['10 20 inch saw'], tokenizeSearchQuery('10-20-inch'))).toBe(
+      false,
+    );
+    expect(
+      matchesNormalizedWords(
+        ["Kohl's® Tylö Sauna & 10” Fan"],
+        tokenizeSearchQuery('"Kohl\'s" Tylö–sauna & 10"'),
+      ),
+    ).toBe(true);
+    expect(matchesNormalizedWords(["Children's Toy"], tokenizeSearchQuery("children's-toy"))).toBe(
+      true,
+    );
+    expect(matchesNormalizedWords(['Sensi WiFi'], tokenizeSearchQuery('Wi-Fi®'))).toBe(true);
+
+    // Astral Unicode code points (UTF-16 surrogate pairs) at dashes and word boundaries.
+    expect(matchesNormalizedWords(['𝐀tshirt'], tshirt)).toBe(false);
+    expect(matchesNormalizedWords(['😀tshirt'], tshirt)).toBe(true);
+    expect(matchesNormalizedWords(['𝐀 𝐛'], tokenizeSearchQuery('𝐀-𝐛'))).toBe(true);
+    expect(matchesNormalizedWords(['𝐀𝐛'], tokenizeSearchQuery('𝐀-𝐛'))).toBe(true);
+    expect(matchesNormalizedWords(['𝐜𝐀𝐛'], tokenizeSearchQuery('𝐀-𝐛'))).toBe(false);
+  });
+
+  it('keeps digit-digit, edge, doubled, standalone, and inch-mark dashes literal and leaves spaced queries unchanged', () => {
+    // Digit-digit stays literal.
+    expect(matchesNormalizedWords(['Model 10-20'], tokenizeSearchQuery('10-20'))).toBe(true);
+    expect(matchesNormalizedWords(['Model 10 20'], tokenizeSearchQuery('10-20'))).toBe(false);
+    expect(matchesNormalizedWords(['Model 1020'], tokenizeSearchQuery('10-20'))).toBe(false);
+    expect(matchesNormalizedWords(['Notice 25-036'], tokenizeSearchQuery('25-036'))).toBe(true);
+    expect(matchesNormalizedWords(['Notice 25 036'], tokenizeSearchQuery('25-036'))).toBe(false);
+    expect(matchesNormalizedWords(['Notice 25036'], tokenizeSearchQuery('25-036'))).toBe(false);
+
+    // Leading, trailing, doubled, standalone, and punctuation-adjacent dashes stay literal.
+    expect(matchesNormalizedWords(['bed-rail'], tokenizeSearchQuery('-rail'))).toBe(true);
+    expect(matchesNormalizedWords(['bed rail'], tokenizeSearchQuery('-rail'))).toBe(false);
+    expect(matchesNormalizedWords(['bedrail'], tokenizeSearchQuery('-rail'))).toBe(false);
+    expect(matchesNormalizedWords(['bed-rail'], tokenizeSearchQuery('bed-'))).toBe(true);
+    expect(matchesNormalizedWords(['bed rail'], tokenizeSearchQuery('bed-'))).toBe(false);
+    expect(matchesNormalizedWords(['bed--rail'], tokenizeSearchQuery('bed--rail'))).toBe(true);
+    expect(matchesNormalizedWords(['bed rail'], tokenizeSearchQuery('bed--rail'))).toBe(false);
+    expect(matchesNormalizedWords(['bedrail'], tokenizeSearchQuery('bed--rail'))).toBe(false);
+    expect(matchesNormalizedWords(['bed-rail'], tokenizeSearchQuery('-'))).toBe(true);
+    expect(matchesNormalizedWords(['bed rail'], tokenizeSearchQuery('-'))).toBe(false);
+    expect(matchesNormalizedWords(['10" fan'], tokenizeSearchQuery('10"'))).toBe(true);
+    expect(matchesNormalizedWords(['10"-fan'], tokenizeSearchQuery('10"-fan'))).toBe(true);
+    expect(matchesNormalizedWords(['10" fan'], tokenizeSearchQuery('10"-fan'))).toBe(false);
+    expect(matchesNormalizedWords(['10"fan'], tokenizeSearchQuery('10"-fan'))).toBe(false);
+
+    // Spaced and non-hyphenated queries stay unchanged.
+    expect(matchesNormalizedWords(['bed-rail'], tokenizeSearchQuery('bed rail'))).toBe(true);
+    expect(matchesNormalizedWords(['bedrail'], tokenizeSearchQuery('bed rail'))).toBe(true);
+    expect(matchesNormalizedWords(['bed safety rail'], tokenizeSearchQuery('bed rail'))).toBe(true);
+    expect(isBlankOrHasSearchWords('-')).toBe(true);
+  });
+
+  it('matches 500-char repeated-hyphen queries in linear time across 5k and 80k haystacks', {
+    timeout: 0,
+  }, () => {
+    const repeatedDash = tokenizeSearchQuery(`${'a-'.repeat(249)}a`);
+    const repeatedDashMiss = tokenizeSearchQuery(`${'a-'.repeat(249)}z`);
+    const overlappingSpaced = tokenizeSearchQuery(`${'b-ab'.repeat(124)}-b`);
+    const cases: Array<[words: readonly string[], make: (n: number) => string, expected: boolean]> =
+      [
+        [repeatedDash, (n) => `b${'a'.repeat(n)}`, false],
+        [overlappingSpaced, (n) => 'ab '.repeat(Math.floor(n / 3)), false],
+        [repeatedDashMiss, (n) => `${'a '.repeat(Math.floor(n / 2))}\ny`, false],
+        [repeatedDash, (n) => '  \r\n'.repeat(Math.floor(n / 4)), false],
+        [repeatedDash, (n) => `${'a-'.repeat(Math.floor(n / 2))}\ny`, true],
+      ];
+    for (const [words, make, expected] of cases) {
+      const { ms80k, ratio } = timeAcrossSizes(make, (haystack) => {
+        const matched = matchesNormalizedWords([haystack], words);
+        if (matched !== expected) {
+          throw new Error(
+            `Unexpected match result ${String(matched)} (expected ${String(expected)})`,
+          );
+        }
+      });
+      expect(ratio).toBeLessThan(64);
+      expect(ms80k).toBeLessThan(100);
+    }
+  });
 });
 
 describe('buildUpstreamWord', () => {
@@ -118,6 +282,25 @@ describe('buildUpstreamWord', () => {
     expect(buildUpstreamWord('Black & Decker', 200)).toBe('[dđ][eèéêë][cç]k[eèéêë]r');
     expect(buildUpstreamWord('A&W', 200)).toBe('[aàáâãäå]&w');
     expect(buildUpstreamWord('C&T', 200)).toBe('[cç]&t');
+    // Hyphenated queries split on \p{Pd} and minus into dash-free SQL Server patterns.
+    expect(buildUpstreamWord('bed-rail', 200)).toBe('r[aàáâãäå][iìíîïıİ][lł]');
+    expect(buildUpstreamWord('bed–rail', 200)).toBe('r[aàáâãäå][iìíîïıİ][lł]');
+    expect(buildUpstreamWord('General-Electric', 200)).toBe(
+      '[eèéêë][lł][eèéêë][cç]tr[iìíîïıİ][cç]',
+    );
+    expect(buildUpstreamWord('air-conditioners', 200)).toBe(
+      '[cç][oòóôõöø][nñ][dđ][iìíîïıİ]t[iìíîïıİ]',
+    );
+    expect(buildUpstreamWord('t-shirt', 200)).toBe('[sšş]h[iìíîïıİ]rt');
+    expect(buildUpstreamWord('wi-fi', 200)).toBe('w[iìíîïıİ]');
+    expect(buildUpstreamWord('3-in-1', 200)).toBe('[iìíîïıİ][nñ]');
+    expect(buildUpstreamWord('10-inch', 200)).toBe('[iìíîïıİ][nñ][cç]h');
+    expect(buildUpstreamWord('10-20', 200)).toBe('10');
+    expect(buildUpstreamWord('25-036', 200)).toBe('036');
+    expect(buildUpstreamWord('-rail', 200)).toBe('r[aàáâãäå][iìíîïıİ][lł]');
+    expect(buildUpstreamWord('bed-', 200)).toBe('b[eèéêë][dđ]');
+    expect(buildUpstreamWord('bed--rail', 200)).toBe('r[aàáâãäå][iìíîïıİ][lł]');
+    expect(buildUpstreamWord('-', 200)).toBeUndefined();
   });
 
   it('caps URL-encoded byte length without cutting inside a character class', () => {
