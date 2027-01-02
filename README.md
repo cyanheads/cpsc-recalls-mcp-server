@@ -99,7 +99,7 @@ CPSC covers consumer products, including some that sit next to another agency's 
 
 - Search unverified public consumer product incident reports published on SaferProducts.gov by required `query` (every-word matching; internal dashes and slashes normalize to spaces while preserving 1-char/1-char pairs like `A/C`, `N/A`, `1/2`, leading/trailing or separator-only tokens, and `AT&T`), optional publication-date bounds (`date_start`, `date_end`), and optional primary victim `severity` (`"Injury"` matches every `"Injury - ..."` category, or choose one exact category such as `"Death"` or `"Incident, No Injury"`).
 - Returns reports sorted newest-first by `publication_date`, along with optional unverified `upc` (preserved as submitted — pass a single 6–14 digit barcode to `cpsc_search_recalls.upc` to check official recalls), pre-paging `counts_by_severity` and `counts_by_year`, and the mandatory 16 CFR 1102.42 accuracy `disclaimer` (report counts are not an injury rate, recall, or proof of a product defect). Unverified submitter and company narratives render as blockquotes; location PII, serial numbers, and victim sex remain excluded.
-- `limit` defaults to 20 and serves up to 200 reports per page with `offset` paging. Errors: `invalid_date_range`, `upstream_blocked` (HTTP 403, not retryable), `upstream_error` (retryable).
+- `limit` defaults to 20 and serves up to 200 reports per page with `offset` paging. Errors: `invalid_date_range`, `upstream_blocked` (HTTP 403, not retryable), `upstream_error`.
 
 ---
 
