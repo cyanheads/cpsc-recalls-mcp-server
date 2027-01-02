@@ -7,7 +7,11 @@ import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
 
 export type ListTool =
-  'cpsc_search_recalls' | 'cpsc_get_recent' | 'cpsc_search_penalties' | 'cpsc_search_reports';
+  | 'cpsc_search_recalls'
+  | 'cpsc_get_recent'
+  | 'cpsc_search_penalties'
+  | 'cpsc_search_reports'
+  | 'cpsc_search_violations';
 
 let clampCounter: ReturnType<typeof createCounter> | undefined;
 

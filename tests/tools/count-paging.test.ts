@@ -59,4 +59,22 @@ it('records one clamp per oversized call even when no continuation is needed', (
   );
   expect(clampedPenalties.capNotice).toContain('500 of the 600 requested penalties');
   expect(clampedPenalties.capNotice).toContain('at most 500 penalties');
+
+  const violations = createCountPaging('cpsc_search_violations', 500, true, 'violation rows');
+  const clampedViolations = violations.slice(
+    Array.from({ length: 501 }, (_, i) => i),
+    { limit: 600, offset: 0 },
+    ctx,
+  );
+  expect(clampedViolations.rows).toHaveLength(500);
+  expect(clampedViolations.hasMore).toBe(true);
+  expect(clampedViolations.capNotice).toBe(
+    'Returned 500 of the 600 requested violation rows: a page holds at most 500 violation rows. Continue with offset 500 for the rest.',
+  );
+  expect(add).toHaveBeenLastCalledWith(1, { 'mcp.tool.name': 'cpsc_search_violations' });
+  expect(info).toHaveBeenLastCalledWith('Recall page limit clamped', {
+    tool: 'cpsc_search_violations',
+    requested: 600,
+    cap: 500,
+  });
 });

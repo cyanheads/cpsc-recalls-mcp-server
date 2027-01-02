@@ -195,6 +195,78 @@ describe('cpsc_search_penalties', () => {
       });
     });
 
+    it('wires hyphenated company and product queries to spaced records while keeping digit-dash and word boundaries intact', async () => {
+      // Hyphenated product matches space-separated category ("Air Conditioners") on both surfaces.
+      for (const product of ['air-conditioners', 'air–conditioners']) {
+        const air = await runToolContract(cpscSearchPenalties, { product });
+        expect(air.isError).toBeFalsy();
+        expect(air.structuredContent).toMatchObject({
+          total_found: 1,
+          effectiveQuery: `product=${JSON.stringify(product)}`,
+          penalties: [
+            {
+              company: 'Daikin Comfort Technologies Manufacturing, Inc. of Waller, Texas',
+              product_categories: [{ type: 'Air Conditioners', category_id: '381' }],
+            },
+          ],
+        });
+        expect(wireText(air)).toContain('Air Conditioners (381)');
+      }
+
+      // Hyphenated company matches space-separated company ("General Electric") on both surfaces.
+      for (const company of ['General-Electric', 'General—Electric']) {
+        const ge = await runToolContract(cpscSearchPenalties, { company });
+        expect(ge.isError).toBeFalsy();
+        expect(ge.structuredContent).toMatchObject({
+          total_found: 1,
+          effectiveQuery: `company=${JSON.stringify(company)}`,
+          penalties: [{ company: 'General Electric', fine_usd: 3_500_000 }],
+        });
+        expect(wireText(ge)).toContain('## General Electric — 2015-02-19 (FY 2015)');
+      }
+
+      // Spaced query still matches hyphenated company ("LM Import-Export").
+      const lmSpaced = await runToolContract(cpscSearchPenalties, {
+        company: 'LM Import Export',
+      });
+      expect(lmSpaced.structuredContent).toMatchObject({
+        total_found: 1,
+        penalties: [{ company: 'LM Import-Export' }],
+      });
+
+      // Digit-digit dashes stay literal and respelled words respect word boundaries.
+      const literalModel = await runToolContract(cpscSearchPenalties, { product: 'T101-05' });
+      expect(literalModel.structuredContent).toMatchObject({
+        total_found: 1,
+        penalties: [{ company: 'Johnson Health Tech of North America' }],
+      });
+
+      mockListPenalties.mockResolvedValueOnce([
+        makePenalty({
+          company: 'Sweatshirt Apparel Co.',
+          product_categories: [{ type: 'Sweatshirts 10 20', category_id: '100' }],
+          release_title: 'Sweatshirt 10 20 Recall Penalty',
+        }),
+      ]);
+      const digitDashMiss = await runToolContract(cpscSearchPenalties, { product: '10-20' });
+      expect(digitDashMiss.structuredContent).toMatchObject({ total_found: 0, penalties: [] });
+
+      mockListPenalties.mockResolvedValueOnce([
+        makePenalty({
+          company: 'Sweatshirt Apparel Co.',
+          product_categories: [{ type: 'Sweatshirts', category_id: '100' }],
+          release_title: 'Sweatshirt Penalty',
+        }),
+      ]);
+      const midWordMiss = await runToolContract(cpscSearchPenalties, { product: 't-shirt' });
+      expect(midWordMiss.structuredContent).toMatchObject({
+        total_found: 0,
+        penalties: [],
+        notice: expect.stringContaining('No CPSC penalties matched'),
+      });
+      expect(wireText(midWordMiss)).toContain('No penalties matched the search criteria.');
+    });
+
     it('filters by penalty_type including folded lowercase upstream rows and case-folded/blank inputs', async () => {
       const criminal = await runToolContract(cpscSearchPenalties, { penalty_type: 'criminal' });
       expect(
@@ -669,6 +741,13 @@ describe('cpsc_search_penalties', () => {
       expect(cpscSearchPenalties.description).toContain(
         'CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.',
       );
+      expect(cpscSearchPenalties.description).toContain('hyphenated words');
+      const inputProps = z.toJSONSchema(cpscSearchPenalties.input).properties as Record<
+        string,
+        { description?: string }
+      >;
+      expect(inputProps.company?.description).toContain('hyphenated words');
+      expect(inputProps.product?.description).toContain('hyphenated words');
 
       const toolPath = new URL(
         '../../src/mcp-server/tools/definitions/cpsc-search-penalties.tool.ts',

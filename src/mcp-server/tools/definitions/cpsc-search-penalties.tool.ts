@@ -207,6 +207,9 @@ function buildZeroMatchNotice(info: ZeroMatchContext): string {
       );
     }
   }
+  parts.push(
+    'For CPSC staff Notices of Violation (requested corrective actions that may not result in a penalty), check cpsc_search_violations.',
+  );
   return parts.join(' ');
 }
 
@@ -216,7 +219,7 @@ export function createCpscSearchPenalties(clampLimits: boolean) {
 
   return tool('cpsc_search_penalties', {
     title: 'Search CPSC Penalties',
-    description: `Search and list CPSC civil and criminal enforcement penalties (FY 1977 to present), ordered newest-first (dated penalties by penalty_date descending, then undated historical entries by fiscal_year descending). Call with no filters to browse the latest penalties, or narrow by company, product, penalty_type, date_start, and date_end. Filters combine with AND; company and product match records containing every normalized word in any order as a case-insensitive substring with no stemming (accents, apostrophes, dashes, quotes, and standalone "&"/"and" are normalized). Setting date_start or date_end excludes historical entries that carry only a fiscal_year and no penalty_date. A page holds up to ${PAGE_CEILING} penalties; continue by adding the number returned to offset. To find related product recalls, search cpsc_search_recalls by company name. CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.`,
+    description: `Search and list CPSC civil and criminal enforcement penalties (FY 1977 to present), ordered newest-first (dated penalties by penalty_date descending, then undated historical entries by fiscal_year descending). Call with no filters to browse the latest penalties, or narrow by company, product, penalty_type, date_start, and date_end. Filters combine with AND; company and product match records containing every normalized word in any order as a case-insensitive substring with no stemming (accents, apostrophes, marks, dashes, quotes, and standalone "&"/"and" are normalized, and hyphenated words also match spaced or joined forms while numeric codes stay literal). Setting date_start or date_end excludes historical entries that carry only a fiscal_year and no penalty_date. A page holds up to ${PAGE_CEILING} penalties; continue by adding the number returned to offset. To find related product recalls, search cpsc_search_recalls by company name; to check CPSC staff Notices of Violation (requested corrective actions that may not result in a penalty), search cpsc_search_violations. CPSC jurisdiction: consumer products, including child-resistant packaging for drugs and supplements, ATVs and snowmobiles, bicycle tires, and gun safes and locks; food and drugs (FDA), on-road vehicles and their tires (NHTSA), boats (USCG), pesticides (EPA), and firearms (ATF) belong to other agencies.`,
     annotations: { readOnlyHint: true, idempotentHint: true },
 
     input: z.object({
@@ -229,7 +232,7 @@ export function createCpscSearchPenalties(clampLimits: boolean) {
         )
         .optional()
         .describe(
-          'Company or entity name to match, e.g. "Peloton", "Daikin", "General Electric". Matches penalties whose company name contains every word, in any order, each as a case-insensitive substring with no stemming. Try a parent, subsidiary, or shorter legal name if a brand returns no matches.',
+          'Company or entity name to match, e.g. "Peloton", "Daikin", "General Electric". Matches penalties whose company name contains every word, in any order, each as a case-insensitive substring with no stemming. Normalizes accents, apostrophes, marks, dashes, quotes, and standalone "&"/"and"; hyphenated words (such as "General-Electric") also match spaced or joined forms while numeric codes (such as "10-20") stay literal. Try a parent, subsidiary, or shorter legal name if a brand returns no matches.',
         ),
       product: z
         .string()
@@ -240,7 +243,7 @@ export function createCpscSearchPenalties(clampLimits: boolean) {
         )
         .optional()
         .describe(
-          'Product keyword to match, e.g. "treadmill", "fireworks", "air conditioners", "ATVs". Matches penalties whose product categories and release title together contain every word, in any order, each as a case-insensitive substring with no stemming.',
+          'Product keyword to match, e.g. "treadmill", "fireworks", "air conditioners", "ATVs". Matches penalties whose product categories and release title together contain every word, in any order, each as a case-insensitive substring with no stemming. Normalizes accents, apostrophes, marks, dashes, quotes, and standalone "&"/"and"; hyphenated words (such as "air-conditioners") also match spaced or joined forms while numeric codes (such as "10-20") stay literal.',
         ),
       penalty_type: z
         .enum(['civil', 'criminal'])
