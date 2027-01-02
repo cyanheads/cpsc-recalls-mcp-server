@@ -15,11 +15,16 @@ import {
 } from '@/mcp-server/tools/recall-notice.js';
 import { productSchema, recallProduct, renderCategory } from '@/mcp-server/tools/recall-product.js';
 import {
+  applyNoRemedyOverride,
+  formatAlternateRecallNumberNote,
   getCpscListingService,
+  getJointAnnouncementRecalls,
+  NO_REMEDY_LISTING_UNAVAILABLE_NOTE,
   type SafetyWarning,
 } from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
 import { REMEDY_OPTIONS_DESCRIPTION } from '@/services/cpsc-recall/remedy-options.js';
+import type { RawRecall } from '@/services/cpsc-recall/types.js';
 
 /** Static jurisdiction note included in every response. */
 const JURISDICTION =
@@ -148,7 +153,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         .array(z.string().describe('Remedy type.'))
         .optional()
         .describe(
-          `${REMEDY_OPTIONS_DESCRIPTION} Present on recalls and omitted on stop-use warnings. Read remedy_instructions when the list is empty or omitted. If instructions are missing too, consult the CPSC notice using the guidance in source_note.`,
+          `${REMEDY_OPTIONS_DESCRIPTION} Present on recalls and omitted on stop-use warnings; reflects withdrawn remedies marked No Remedy Available in CPSC's recall listing. Read remedy_instructions when the list is empty or omitted. If instructions are missing too, consult the CPSC notice using the guidance in source_note.`,
         ),
       remedy_instructions: z
         .string()
@@ -204,7 +209,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
       data_quality_notes: z
         .array(z.string().describe('One issue or provenance note observed on the CPSC record.'))
         .describe(
-          'The server flags a missing description, absent hazard text, missing product entries, a malformed cpsc_url, or supplemental recall listing provenance. These checks do not assess the notice itself. Empty when no issues were detected.',
+          "The server flags a missing description, absent hazard text, missing product entries, a malformed cpsc_url, withdrawn remedies marked No Remedy Available in CPSC's recall listing, alternate listing recall numbers, or supplemental recall listing provenance. These checks do not assess the notice itself. Empty when no issues were detected.",
         ),
 
       cpsc_jurisdiction: z
@@ -340,44 +345,59 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         }
 
         // Best-effort cross-type hint when the requested number belongs to a formal recall.
-        let matchingRecallTitle: string | undefined;
+        let crossTypeHint: string | undefined;
         let recallCheckFailed = false;
         try {
           const recallCheck = await getCpscRecallService().getByNumber(recallNumber, ctx);
           if (recallCheck.recall !== null) {
-            matchingRecallTitle = recallCheck.recall.Title;
+            crossTypeHint = `"${recallNumber}" belongs to a CPSC recall (${recallCheck.recall.Title}) — call cpsc_get_recall with recall_number "${recallNumber}" and notice_type "recall".`;
           } else if (recallCheck.otherNumbers.length === 0) {
-            const listingRecall = await getCpscListingService().lookupMissingRecall(
-              recallNumber,
-              ctx,
-            );
-            if (listingRecall !== null) {
-              matchingRecallTitle = listingRecall.title;
+            const jointNumbers = getJointAnnouncementRecalls(recallNumber);
+            if (jointNumbers && jointNumbers.length > 0) {
+              const canonicals = jointNumbers.join(', ');
+              crossTypeHint = `"${recallNumber}" is associated with separate CPSC recalls (${canonicals}) — call cpsc_get_recall with the specific recall number and notice_type "recall".`;
+            } else {
+              const listingOutcome = await getCpscListingService().lookupListingRecall(
+                recallNumber,
+                ctx,
+              );
+              if (listingOutcome.kind === 'missing') {
+                crossTypeHint = `"${recallNumber}" belongs to a CPSC recall (${listingOutcome.recall.title}) — call cpsc_get_recall with recall_number "${recallNumber}" and notice_type "recall".`;
+              } else if (listingOutcome.kind === 'alias_single') {
+                const titleSuffix = listingOutcome.title ? ` (${listingOutcome.title})` : '';
+                crossTypeHint = `"${recallNumber}" appears in CPSC's recall listing for CPSC recall "${listingOutcome.canonicalNumber}"${titleSuffix} — call cpsc_get_recall with recall_number "${listingOutcome.canonicalNumber}" and notice_type "recall".`;
+              } else if (listingOutcome.kind === 'alias_multiple') {
+                const canonicals = listingOutcome.canonicalNumbers.join(', ');
+                crossTypeHint = `"${recallNumber}" is associated with separate CPSC recalls (${canonicals}) — call cpsc_get_recall with the specific recall number and notice_type "recall".`;
+              }
             }
           }
         } catch (err) {
           if (ctx.signal?.aborted) throw err;
           recallCheckFailed = true;
         }
-        if (matchingRecallTitle !== undefined) {
+        if (crossTypeHint !== undefined) {
           throw ctx.fail(
             'not_found',
             `No CPSC stop-use product safety warning found with number "${recallNumber}".`,
-            {
-              recovery: {
-                hint: `"${recallNumber}" belongs to a CPSC recall (${matchingRecallTitle}) — call cpsc_get_recall with recall_number "${recallNumber}" and notice_type "recall".`,
-              },
-            },
+            { recovery: { hint: crossTypeHint } },
           );
         }
+        const today = new Date().toISOString().slice(0, 10);
+        const warningLagSuffix =
+          listingDate !== undefined && today > listingDate
+            ? ` CPSC's warning listing was last updated on ${listingDate}, so stop-use warnings issued after ${listingDate} may not appear yet.`
+            : '';
         throw ctx.fail(
           'not_found',
           `No CPSC stop-use product safety warning found with number "${recallNumber}".`,
           {
             recovery: {
-              hint: recallCheckFailed
-                ? 'Verify the 5-digit stop-use warning number with cpsc_search_recalls or cpsc_get_recent using notice_type "warning". Formal recalls could not be checked for a matching number.'
-                : 'Verify the 5-digit stop-use warning number using cpsc_search_recalls or cpsc_get_recent with notice_type "warning", or pass notice_type "recall" if looking up a formal recall.',
+              hint: `${
+                recallCheckFailed
+                  ? 'Verify the 5-digit stop-use warning number with cpsc_search_recalls or cpsc_get_recent using notice_type "warning". Formal recalls could not be checked for a matching number.'
+                  : 'Verify the 5-digit stop-use warning number using cpsc_search_recalls or cpsc_get_recent with notice_type "warning", or pass notice_type "recall" if looking up a formal recall.'
+              }${warningLagSuffix}`,
             },
           },
         );
@@ -388,6 +408,9 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
         () => svc.getByNumber(recallNumber, ctx),
         'CPSC API request failed',
       );
+
+      let raw: RawRecall;
+      let alternateNumberNote: string | undefined;
 
       if (lookup.recall === null) {
         const others = lookup.otherNumbers.join(', ');
@@ -403,12 +426,13 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
           );
         }
 
-        const listingRecall = await fetchUpstream(
-          () => getCpscListingService().lookupMissingRecall(recallNumber, ctx),
+        const listingOutcome = await fetchUpstream(
+          () => getCpscListingService().lookupListingRecall(recallNumber, ctx),
           `Recall "${recallNumber}" was not found in the primary CPSC recall feed and the supplemental CPSC recall listing could not be checked`,
         );
 
-        if (listingRecall !== null) {
+        if (listingOutcome.kind === 'missing') {
+          const listingRecall = listingOutcome.recall;
           const hazards = listingRecall.hazards.map((description) => ({ description }));
           const products = listingRecall.products.map(recallProduct);
           const data_quality_notes: string[] = [];
@@ -454,45 +478,100 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
           };
         }
 
-        // Best-effort cross-type hint when the requested number belongs to a stop-use warning.
-        let matchingWarning: SafetyWarning | null = null;
-        let warningCheckFailed = false;
-        try {
-          const warningLookup = await getCpscListingService().lookupWarningByNumber(
-            recallNumber,
-            ctx,
-            { includeCrossLinks: false },
+        if (listingOutcome.kind === 'alias_multiple') {
+          const canonicals = listingOutcome.canonicalNumbers.join(', ');
+          throw ctx.fail(
+            'not_found',
+            `No single CPSC recall has the number "${recallNumber}"; CPSC's recall listing associates it with multiple separate recalls (${canonicals}).`,
+            {
+              recovery: {
+                hint: `${canonicals} are separate recalls — call cpsc_get_recall with the specific recall number you mean.`,
+              },
+            },
           );
-          matchingWarning = warningLookup.warning;
-        } catch (err) {
-          if (ctx.signal?.aborted) throw err;
-          warningCheckFailed = true;
         }
 
-        if (matchingWarning !== null) {
-          throw ctx.fail('not_found', `No CPSC recall found with number "${recallNumber}".`, {
-            recovery: {
-              hint: `"${recallNumber}" is a CPSC stop-use product safety warning (${matchingWarning.title}) — call cpsc_get_recall with recall_number "${recallNumber}" and notice_type "warning".`,
-            },
-          });
-        }
-        if (warningCheckFailed) {
-          throw ctx.fail('not_found', `No CPSC recall found with number "${recallNumber}".`, {
-            recovery: {
-              hint: 'Verify the recall number: 5 digits, e.g. "25043", with a letter a–d on some 1998–2001 records, e.g. "99003a". Use cpsc_search_recalls or cpsc_get_recent to find the correct number. CPSC stop-use warnings could not be checked for this number.',
-            },
-          });
-        }
+        if (listingOutcome.kind === 'alias_single') {
+          if (listingOutcome.rawRecall !== undefined) {
+            raw = listingOutcome.rawRecall;
+          } else {
+            const canonicalLookup = await fetchUpstream(
+              () => svc.getByNumber(listingOutcome.canonicalNumber, ctx),
+              'CPSC API request failed',
+            );
+            if (canonicalLookup.recall === null) {
+              throw ctx.fail(
+                'not_found',
+                `No CPSC recall found with number "${recallNumber}"; CPSC's recall listing matched recall "${listingOutcome.canonicalNumber}", which could not be retrieved from the primary CPSC recall feed.`,
+                {
+                  recovery: {
+                    hint: `Try cpsc_get_recall with recall_number "${listingOutcome.canonicalNumber}", or search with cpsc_search_recalls or cpsc_get_recent.`,
+                  },
+                },
+              );
+            }
+            raw = canonicalLookup.recall;
+          }
+          alternateNumberNote = formatAlternateRecallNumberNote(recallNumber, raw.RecallNumber);
+        } else {
+          // Best-effort cross-type hint when the requested number belongs to a stop-use warning.
+          let matchingWarning: SafetyWarning | null = null;
+          let warningCheckFailed = false;
+          try {
+            const warningLookup = await getCpscListingService().lookupWarningByNumber(
+              recallNumber,
+              ctx,
+              { includeCrossLinks: false },
+            );
+            matchingWarning = warningLookup.warning;
+          } catch (err) {
+            if (ctx.signal?.aborted) throw err;
+            warningCheckFailed = true;
+          }
 
-        throw ctx.fail('not_found', `No CPSC recall found with number "${recallNumber}".`);
+          if (matchingWarning !== null) {
+            throw ctx.fail('not_found', `No CPSC recall found with number "${recallNumber}".`, {
+              recovery: {
+                hint: `"${recallNumber}" is a CPSC stop-use product safety warning (${matchingWarning.title}) — call cpsc_get_recall with recall_number "${recallNumber}" and notice_type "warning".`,
+              },
+            });
+          }
+          if (warningCheckFailed) {
+            throw ctx.fail('not_found', `No CPSC recall found with number "${recallNumber}".`, {
+              recovery: {
+                hint: 'Verify the recall number: 5 digits, e.g. "25043", with a letter a–d on some 1998–2001 records, e.g. "99003a". Use cpsc_search_recalls or cpsc_get_recent to find the correct number. CPSC stop-use warnings could not be checked for this number.',
+              },
+            });
+          }
+
+          throw ctx.fail('not_found', `No CPSC recall found with number "${recallNumber}".`);
+        }
+      } else {
+        raw = lookup.recall;
       }
-      const raw = lookup.recall;
 
-      const hazards = raw.Hazards.filter((h) => h.Name).map((h) => ({ description: h.Name }));
-      const products = raw.Products.map(recallProduct);
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      }
+
+      const noRemedyLookup = await getCpscListingService().getNoRemedyOverrideForRecall(raw, ctx);
+      let effectiveRaw = raw;
+      let noRemedyNote: string | undefined;
+      if (noRemedyLookup.unavailable) {
+        noRemedyNote = NO_REMEDY_LISTING_UNAVAILABLE_NOTE;
+      } else {
+        const applied = applyNoRemedyOverride(raw, noRemedyLookup.override);
+        effectiveRaw = applied.recall;
+        noRemedyNote = applied.note;
+      }
+
+      const hazards = effectiveRaw.Hazards.filter((h) => h.Name).map((h) => ({
+        description: h.Name,
+      }));
+      const products = effectiveRaw.Products.map(recallProduct);
 
       const data_quality_notes: string[] = [];
-      if (!raw.Description?.trim()) {
+      if (!effectiveRaw.Description?.trim()) {
         data_quality_notes.push(
           'CPSC published no description text for this recall. Check the product names, image captions, and official CPSC recall page for model numbers.',
         );
@@ -503,33 +582,42 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
       if (products.length === 0) {
         data_quality_notes.push('CPSC listed no product entries for this recall.');
       }
+      const notice = recallNotice(effectiveRaw.URL, data_quality_notes);
+      if (alternateNumberNote !== undefined) {
+        data_quality_notes.push(alternateNumberNote);
+      }
+      if (noRemedyNote !== undefined) {
+        data_quality_notes.push(noRemedyNote);
+      }
 
       return {
         notice_type: 'recall' as const,
-        recall_number: raw.RecallNumber,
-        recall_date: raw.RecallDate.slice(0, 10),
-        last_updated: raw.LastPublishDate.slice(0, 10),
-        title: raw.Title,
-        description: raw.Description,
-        ...recallNotice(raw.URL, data_quality_notes),
-        consumer_contact: raw.ConsumerContact,
+        recall_number: effectiveRaw.RecallNumber,
+        recall_date: effectiveRaw.RecallDate.slice(0, 10),
+        last_updated: effectiveRaw.LastPublishDate.slice(0, 10),
+        title: effectiveRaw.Title,
+        description: effectiveRaw.Description,
+        ...notice,
+        consumer_contact: effectiveRaw.ConsumerContact,
         hazards,
-        remedy_options: raw.RemedyOptions.map((o) => o.Option).filter(Boolean),
-        remedy_instructions: raw.Remedies.map((r) => r.Name)
+        remedy_options: effectiveRaw.RemedyOptions.map((o) => o.Option).filter(Boolean),
+        remedy_instructions: effectiveRaw.Remedies.map((r) => r.Name)
           .filter(Boolean)
           .join(' '),
         products,
-        upcs: raw.ProductUPCs.map((u) => u.UPC).filter(Boolean),
-        injuries: raw.Injuries.map((i) => i.Name)
+        upcs: effectiveRaw.ProductUPCs.map((u) => u.UPC).filter(Boolean),
+        injuries: effectiveRaw.Injuries.map((i) => i.Name)
           .filter(Boolean)
           .join(' '),
-        manufacturers: raw.Manufacturers.map((m) => m.Name).filter(Boolean),
-        importers: raw.Importers.map((i) => i.Name).filter(Boolean),
-        retailers: raw.Retailers.map((r) => r.Name).filter(Boolean),
-        distributors: raw.Distributors.map((d) => d.Name).filter(Boolean),
-        manufacturer_countries: raw.ManufacturerCountries.map((c) => c.Country).filter(Boolean),
-        images: raw.Images.map((img) => ({ url: img.URL, caption: img.Caption })),
-        coordinated_recalls: raw.Inconjunctions.map((inj) => inj.URL).filter(Boolean),
+        manufacturers: effectiveRaw.Manufacturers.map((m) => m.Name).filter(Boolean),
+        importers: effectiveRaw.Importers.map((i) => i.Name).filter(Boolean),
+        retailers: effectiveRaw.Retailers.map((r) => r.Name).filter(Boolean),
+        distributors: effectiveRaw.Distributors.map((d) => d.Name).filter(Boolean),
+        manufacturer_countries: effectiveRaw.ManufacturerCountries.map((c) => c.Country).filter(
+          Boolean,
+        ),
+        images: effectiveRaw.Images.map((img) => ({ url: img.URL, caption: img.Caption })),
+        coordinated_recalls: effectiveRaw.Inconjunctions.map((inj) => inj.URL).filter(Boolean),
         data_quality_notes,
         cpsc_jurisdiction: JURISDICTION,
         source_note: SOURCE_NOTE,
@@ -677,9 +765,17 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
 
       if (result.images.length > 0) {
         lines.push(`## Images (${result.images.length}) — captions are CPSC source text`);
+        let previousCaption: string | undefined;
         for (const img of result.images) {
           lines.push(`- ${markdownImage(img.caption, img.url)}`);
-          lines.push(asSourceText(img.caption));
+          const trimmed = img.caption.trim();
+          if (trimmed.length > 0 && trimmed !== previousCaption) {
+            lines.push(asSourceText(img.caption));
+            lines.push('');
+          }
+          previousCaption = trimmed;
+        }
+        if (lines.at(-1) !== '') {
           lines.push('');
         }
       }
@@ -695,7 +791,7 @@ export function createCpscGetRecall(normalizeRecallNumbers: boolean) {
       if (result.data_quality_notes.length > 0) {
         lines.push('## Data quality (server-assessed)');
         for (const note of result.data_quality_notes) {
-          lines.push(`- ${note}`);
+          lines.push(`- ${md(note)}`);
         }
         lines.push('');
       }

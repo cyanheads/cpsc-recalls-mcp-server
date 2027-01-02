@@ -15,10 +15,12 @@ import {
   SOURCE_NOTE,
 } from '@/mcp-server/tools/recall-notice.js';
 import {
+  applyNoRemedyOverride,
   filterNonDuplicateMissingRecalls,
   getCpscListingService,
   type ListingRecall,
   type MissingRecallsResult,
+  type NoRemedyOverride,
   type SafetyWarning,
   type WarningsCountResult,
   type WarningsResult,
@@ -74,46 +76,55 @@ const recentRecallSchema = z
       .array(z.string().describe('Remedy type.'))
       .optional()
       .describe(
-        `${REMEDY_OPTIONS_DESCRIPTION} Present on recalls and omitted on stop-use warnings. Open cpsc_get_recall for remedy or consumer-action instructions when the list is empty or omitted.`,
+        `${REMEDY_OPTIONS_DESCRIPTION} Present on recalls and omitted on stop-use warnings; reflects withdrawn remedies marked No Remedy Available in CPSC's recall listing. Open cpsc_get_recall for remedy or consumer-action instructions when the list is empty or omitted.`,
       ),
     products: z.array(z.string().describe('Product name.')).describe('Product names covered.'),
     ...noticeSchema.shape,
     data_quality_notes: z
       .array(z.string().describe('One issue or provenance note observed on the CPSC record.'))
       .describe(
-        'The server flags absent hazard text, missing product entries, entries with no names at all, malformed notice links, unnumbered warnings, or supplemental recall listing provenance. These checks do not assess the notice itself. Empty when no issues were detected.',
+        "The server flags absent hazard text, missing product entries, entries with no names at all, malformed notice links, unnumbered warnings, withdrawn remedies marked No Remedy Available in CPSC's recall listing, or supplemental recall listing provenance. These checks do not assess the notice itself. Empty when no issues were detected.",
       ),
   })
   .describe('A recent CPSC recall or stop-use product safety warning.');
 
 type RecentRecall = z.infer<typeof recentRecallSchema>;
 
-/** Shapes one primary recall record for the response. */
-function toRecentRecall(r: RawRecall): RecentRecall {
-  const hazards = r.Hazards.map((h) => h.Name).filter(Boolean);
-  const products = r.Products.map((p) => p.Name).filter(Boolean);
+/** Shapes one primary recall record for the response, applying any withdrawn-remedy override. */
+function toRecentRecall(
+  r: RawRecall,
+  noRemedyOverrides?: ReadonlyMap<string, NoRemedyOverride>,
+): RecentRecall {
+  const applied = applyNoRemedyOverride(r, noRemedyOverrides);
+  const effective = applied.recall;
+  const hazards = effective.Hazards.map((h) => h.Name).filter(Boolean);
+  const products = effective.Products.map((p) => p.Name).filter(Boolean);
 
   const data_quality_notes: string[] = [];
   if (hazards.length === 0) {
     data_quality_notes.push('CPSC listed no hazard description for this recall.');
   }
-  if (r.Products.length === 0) {
+  if (effective.Products.length === 0) {
     data_quality_notes.push('CPSC listed no product entries for this recall.');
   } else if (products.length === 0) {
     data_quality_notes.push(
       'CPSC listed no product names for this recall. Check cpsc_get_recall for product categories.',
     );
   }
+  const notice = recallNotice(effective.URL, data_quality_notes);
+  if (applied.note !== undefined) {
+    data_quality_notes.push(applied.note);
+  }
 
   return {
     notice_type: 'recall',
-    recall_number: r.RecallNumber,
-    recall_date: r.RecallDate.slice(0, 10),
-    title: r.Title,
+    recall_number: effective.RecallNumber,
+    recall_date: effective.RecallDate.slice(0, 10),
+    title: effective.Title,
     hazards,
-    remedy_options: r.RemedyOptions.map((o) => o.Option).filter(Boolean),
+    remedy_options: effective.RemedyOptions.map((o) => o.Option).filter(Boolean),
     products,
-    ...recallNotice(r.URL, data_quality_notes),
+    ...notice,
     data_quality_notes,
   };
 }
@@ -211,7 +222,7 @@ function renderRecallBlock(r: RecentRecall): string {
   lines.push(`Products: ${productText}`);
   lines.push(renderNotice('CPSC page', r));
   if (r.data_quality_notes.length > 0) {
-    lines.push(`**Data quality (server-assessed):** ${r.data_quality_notes.join(' ')}`);
+    lines.push(`**Data quality (server-assessed):** ${r.data_quality_notes.map(md).join(' ')}`);
   }
   lines.push('---');
   return lines.join('\n');
@@ -226,6 +237,7 @@ interface PageState {
   total_found: number;
   truncated: boolean;
   warnings_found?: number | undefined;
+  warnings_listing_date?: string | undefined;
 }
 
 /** The text before the record blocks, for a page that returned `returned` records. */
@@ -251,6 +263,9 @@ function renderHeader(page: PageState, returned: number): string {
   }
   if (page.listing_date !== undefined) {
     lines.push(`Warning listing updated: ${page.listing_date}`);
+  }
+  if (page.warnings_listing_date !== undefined) {
+    lines.push(`Warning listing updated: ${page.warnings_listing_date}`);
   }
   if (page.has_more) {
     lines.push(`More available — repeat with offset ${page.offset + returned}.`);
@@ -319,7 +334,13 @@ export function createCpscGetRecent(clampLimits: boolean) {
         .number()
         .optional()
         .describe(
-          'Count of CPSC stop-use product safety warnings issued in this window (not included in total_found). Included when notice_type is "recall" and the warning listing is available; omitted with a notice otherwise.',
+          'Count of CPSC stop-use product safety warnings issued in this window (not included in total_found). Included when notice_type is "recall" and the warning listing is available; omitted with a notice otherwise. Check warnings_listing_date for when the warning listing was last updated.',
+        ),
+      warnings_listing_date: z
+        .string()
+        .optional()
+        .describe(
+          'ISO 8601 UTC date (YYYY-MM-DD) the CPSC product safety warning listing was last updated, included when notice_type is "recall" and warnings_found is present.',
         ),
       listing_date: z
         .string()
@@ -351,7 +372,7 @@ export function createCpscGetRecent(clampLimits: boolean) {
         .string()
         .optional()
         .describe(
-          `Present when the page needs explaining: an empty window, an offset past the last record, a page capped at ${PAGE_CEILING} recalls under a larger limit with more remaining, supplemental listing degradation, a non-zero stop-use warning count hint, or unavailable warning cross-links.`,
+          `Present when the page needs explaining: an empty window, an offset past the last record, a page capped at ${PAGE_CEILING} recalls under a larger limit with more remaining, supplemental listing degradation, a non-zero stop-use warning count hint, warning listing lag past the last update date, or unavailable warning cross-links.`,
         ),
     },
 
@@ -423,21 +444,41 @@ export function createCpscGetRecent(clampLimits: boolean) {
         } = paging.slice(inWindow, input, ctx, 'stop-use warnings');
         const recalls = rows.map(toRecentWarning);
 
+        const listingDate = warningsResult.listingDate;
+        const hasWarningLag = listingDate !== undefined && dateEnd > listingDate;
+        const expandHint =
+          input.days < MAX_DAYS
+            ? ` Raise days (up to ${MAX_DAYS}) for a longer window.`
+            : ` ${MAX_DAYS} days is the longest window this tool covers — use cpsc_search_recalls with notice_type "warning", date_start, and date_end to reach older warnings.`;
+
         const noticeParts: string[] = [];
         if (total_found === 0) {
-          noticeParts.push(
-            `No CPSC stop-use product safety warnings were issued between ${dateStart} and ${dateEnd}.${
-              input.days < MAX_DAYS
-                ? ` Raise days (up to ${MAX_DAYS}) for a longer window.`
-                : ` ${MAX_DAYS} days is the longest window this tool covers — use cpsc_search_recalls with notice_type "warning", date_start, and date_end to reach older warnings.`
-            }`,
-          );
-        } else if (input.offset >= total_found) {
-          noticeParts.push(
-            `Offset ${input.offset} is past the last of the ${total_found} stop-use warning${total_found === 1 ? '' : 's'} in this window, so this page is empty. Use an offset below ${total_found}.`,
-          );
-        } else if (capNotice) {
-          noticeParts.push(capNotice);
+          if (hasWarningLag && dateStart > listingDate) {
+            noticeParts.push(
+              `CPSC's product safety warning listing was last updated on ${listingDate}, so stop-use warnings issued between ${dateStart} and ${dateEnd} are not in the listing yet.${expandHint}`,
+            );
+          } else if (hasWarningLag) {
+            noticeParts.push(
+              `No CPSC stop-use product safety warnings are listed between ${dateStart} and ${listingDate}; CPSC's warning listing was last updated on ${listingDate}, so warnings issued after ${listingDate} (through ${dateEnd}) are not in the listing yet.${expandHint}`,
+            );
+          } else {
+            noticeParts.push(
+              `No CPSC stop-use product safety warnings were issued between ${dateStart} and ${dateEnd}.${expandHint}`,
+            );
+          }
+        } else {
+          if (input.offset >= total_found) {
+            noticeParts.push(
+              `Offset ${input.offset} is past the last of the ${total_found} stop-use warning${total_found === 1 ? '' : 's'} in this window, so this page is empty. Use an offset below ${total_found}.`,
+            );
+          } else if (capNotice) {
+            noticeParts.push(capNotice);
+          }
+          if (hasWarningLag) {
+            noticeParts.push(
+              `CPSC's product safety warning listing was last updated on ${listingDate}; stop-use warnings issued after ${listingDate} are not yet in the listing.`,
+            );
+          }
         }
         if (warningsResult.crossLinksUnavailable) {
           noticeParts.push(
@@ -533,12 +574,12 @@ export function createCpscGetRecent(clampLimits: boolean) {
         (r) => r.recallDate >= dateStart && r.recallDate <= dateEnd,
       );
       const uniqueMissing = filterNonDuplicateMissingRecalls(raw, inWindowMissing);
+      const mapPrimary = (r: RawRecall) => toRecentRecall(r, missingResult.noRemedyOverrides);
       const merged =
         uniqueMissing.length === 0
-          ? raw.map(toRecentRecall)
-          : [...raw.map(toRecentRecall), ...uniqueMissing.map(toRecentListingRecall)].sort(
-              (a, b) =>
-                a.recall_date === b.recall_date ? 0 : a.recall_date > b.recall_date ? -1 : 1,
+          ? raw.map(mapPrimary)
+          : [...raw.map(mapPrimary), ...uniqueMissing.map(toRecentListingRecall)].sort((a, b) =>
+              a.recall_date === b.recall_date ? 0 : a.recall_date > b.recall_date ? -1 : 1,
             );
 
       const total_found = merged.length;
@@ -550,6 +591,8 @@ export function createCpscGetRecent(clampLimits: boolean) {
         : warningsCountResult.warnings.filter(
             (w) => w.warningDate >= dateStart && w.warningDate <= dateEnd,
           ).length;
+      const warningsListingDate =
+        warningsFound !== undefined ? warningsCountResult.listingDate : undefined;
 
       const noticeParts: string[] = [];
       if (total_found === 0) {
@@ -568,13 +611,13 @@ export function createCpscGetRecent(clampLimits: boolean) {
         noticeParts.push(capNotice);
       }
 
-      if (missingResult.degradedReason === 'loading') {
+      if (missingResult.degradedReason) {
+        const state =
+          missingResult.degradedReason === 'loading' ? 'is still loading' : 'was unavailable';
         noticeParts.push(
-          'Supplemental CPSC recall listing is still loading; results reflect the primary CPSC recall feed only.',
-        );
-      } else if (missingResult.degradedReason === 'unavailable') {
-        noticeParts.push(
-          'Supplemental CPSC recall listing was unavailable; results reflect the primary CPSC recall feed only.',
+          missingResult.noRemedyOverrides === undefined
+            ? `Supplemental CPSC recall listing ${state}; results reflect the primary CPSC recall feed only and withdrawn-remedy status could not be checked.`
+            : `Supplemental CPSC recall listing ${state}; results reflect the primary CPSC recall feed only (withdrawn-remedy overrides were applied from the cached recall listing).`,
         );
       }
 
@@ -582,10 +625,17 @@ export function createCpscGetRecent(clampLimits: boolean) {
         noticeParts.push(
           'CPSC stop-use product safety warning count was unavailable for this window; call cpsc_get_recent with notice_type "warning" to check warnings directly.',
         );
-      } else if (warningsFound !== undefined && warningsFound > 0) {
-        noticeParts.push(
-          `Also found ${warningsFound} CPSC stop-use product safety warning${warningsFound === 1 ? '' : 's'} in this window (not included in total_found) — call cpsc_get_recent with days ${input.days} and notice_type "warning" to list them.`,
-        );
+      } else if (warningsFound !== undefined) {
+        if (warningsFound > 0) {
+          noticeParts.push(
+            `Also found ${warningsFound} CPSC stop-use product safety warning${warningsFound === 1 ? '' : 's'} in this window (not included in total_found) — call cpsc_get_recent with days ${input.days} and notice_type "warning" to list them.`,
+          );
+        }
+        if (warningsListingDate !== undefined && dateEnd > warningsListingDate) {
+          noticeParts.push(
+            `CPSC's product safety warning listing was last updated on ${warningsListingDate}, so warnings_found does not include stop-use warnings issued after ${warningsListingDate}.`,
+          );
+        }
       }
 
       if (noticeParts.length > 0) {
@@ -598,12 +648,18 @@ export function createCpscGetRecent(clampLimits: boolean) {
         offset: input.offset,
         has_more,
         ...(warningsFound !== undefined ? { warnings_found: warningsFound } : {}),
+        ...(warningsListingDate !== undefined
+          ? { warnings_listing_date: warningsListingDate }
+          : {}),
       });
 
       return {
         period,
         total_found,
         ...(warningsFound !== undefined ? { warnings_found: warningsFound } : {}),
+        ...(warningsListingDate !== undefined
+          ? { warnings_listing_date: warningsListingDate }
+          : {}),
         offset: input.offset,
         cpsc_jurisdiction: JURISDICTION,
         source_note: SOURCE_NOTE,

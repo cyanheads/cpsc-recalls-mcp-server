@@ -1,6 +1,7 @@
 /**
  * @fileoverview Shared conditional CPSC CSV listing service providing missing recalls
- * (absent from the primary Recall API), stop-use product safety warnings, and
+ * (absent from the primary Recall API), listing-vs-API alternate recall number resolution,
+ * withdrawn-remedy (`No Remedy Available`) overrides, stop-use product safety warnings, and
  * warning-to-recall cross-links with If-Modified-Since 304 revalidation and bounded
  * service-owned single-flight refresh lifecycle.
  * @module services/cpsc-recall/cpsc-listing-service
@@ -35,7 +36,16 @@ export const WARNINGS_LISTING_URL =
  * Joint announcements in the recall listing whose individual recalls are already carried
  * separately in the primary Recall API (e.g., `22048` summarizes `22045`–`22047`).
  */
-export const EXCLUDED_JOINT_ANNOUNCEMENTS: ReadonlySet<string> = new Set(['22048']);
+export const JOINT_ANNOUNCEMENT_RECALLS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['22048', ['22045', '22046', '22047']],
+]);
+
+/**
+ * Plain-text `data_quality_notes` disclosure used when a primary recall lookup cannot check
+ * CPSC's recall listing for withdrawn remedies within the bounded wait.
+ */
+export const NO_REMEDY_LISTING_UNAVAILABLE_NOTE =
+  "CPSC's recall listing could not be checked for withdrawn remedies; remedy_options reflect the primary CPSC recall feed only.";
 
 /** Freshness window before a cached listing snapshot revalidates with `If-Modified-Since`. */
 export const FRESHNESS_TTL_MS = 24 * 60 * 60 * 1000;
@@ -67,6 +77,19 @@ const MANUFACTURER_CUSTOM_LABEL_PATTERN = /^manufacturer/i;
 const COMBINING_MARKS_PATTERN = /\p{Mn}/gu;
 const STRIPPED_QUOTE_MARKS_PATTERN = /[\u2018\u2019\u201c\u201d'"]/g;
 const NON_ALNUM_RUN_PATTERN = /[^a-z0-9]+/g;
+/** Windows-1252 C1 numeric entities (`&#128;`–`&#159;` / `&#x80;`–`&#x9f;`) left raw by `normalizeText`. */
+const WIN1252_ENTITY_PATTERN = /&#(1[2-5]\d);|&#x([89][0-9a-f]);/gi;
+/** Parenthesized trademark/registered marks `(tm)` / `(r)` (leaves `(c)` statutory subsections intact). */
+const PAREN_TRADEMARK_PATTERN = /\((?:tm|r)\)/gi;
+const WIN1252_DEDUP_CHARS = new Map<number, string>([
+  [145, '\u2018'],
+  [146, '\u2019'],
+  [147, '\u201c'],
+  [148, '\u201d'],
+  [150, '\u2013'],
+  [151, '\u2014'],
+  [153, ''],
+]);
 
 const RECALLS_REQUIRED_COLUMNS = ['Recall Number', 'Date', 'Recall Heading'] as const;
 const WARNINGS_REQUIRED_COLUMNS = [
@@ -78,8 +101,12 @@ const WARNINGS_REQUIRED_COLUMNS = [
 const CACHE_KEYS = {
   warnings: 'warnings',
   warningLinks: 'warning-links',
+  noRemedyOverrides: 'no-remedy-overrides',
   missingRecalls: 'missing-recalls',
 } as const;
+
+const NO_REMEDY_AVAILABLE = 'No Remedy Available';
+const NO_REMEDY_AVAILABLE_LOWER = NO_REMEDY_AVAILABLE.toLowerCase();
 
 type DatasetKey = (typeof CACHE_KEYS)[keyof typeof CACHE_KEYS];
 
@@ -143,6 +170,25 @@ export interface SafetyWarning {
   readonly warningNumber?: string;
 }
 
+/**
+ * Listing-derived remedy withdrawal metadata for a recall whose row in
+ * `recalls_recall_listing.csv` includes `"No Remedy Available"`.
+ */
+export interface NoRemedyOverride {
+  readonly listingDate?: string;
+  readonly normalizedTitle: string;
+  readonly recallNumber: string;
+  readonly remedyOptions: readonly string[];
+  readonly remedyText: string;
+}
+
+/** Result of {@link applyNoRemedyOverride}. */
+export interface NoRemedyOverrideApplication {
+  readonly applied: boolean;
+  readonly note?: string;
+  readonly recall: RawRecall;
+}
+
 /** Reason a list/search missing-recalls supplement degraded rather than merging listing rows. */
 export type MissingRecallsDegradedReason = 'loading' | 'unavailable';
 
@@ -151,7 +197,40 @@ export interface MissingRecallsResult {
   readonly degradedDetail?: string;
   readonly degradedReason?: MissingRecallsDegradedReason;
   readonly listingDate?: string;
+  readonly noRemedyOverrides?: ReadonlyMap<string, NoRemedyOverride>;
+  readonly overriddenNoRemedyRecalls?: readonly RawRecall[];
   readonly recalls: readonly ListingRecall[];
+}
+
+/** Outcome of {@link CpscListingService.lookupListingRecall}. */
+export type ListingRecallLookupResult =
+  | { readonly kind: 'missing'; readonly recall: ListingRecall }
+  | {
+      readonly kind: 'alias_single';
+      readonly canonicalNumber: string;
+      /** Present on cold lookups where the targeted ±30-day API query already fetched the record. */
+      readonly rawRecall?: RawRecall;
+      readonly title?: string;
+    }
+  | {
+      readonly kind: 'alias_multiple';
+      readonly canonicalNumbers: readonly string[];
+    }
+  | { readonly kind: 'none' };
+
+/** Outcome of {@link CpscListingService.getNoRemedyOverrides}. */
+export interface NoRemedyOverridesResult {
+  readonly listingDate?: string;
+  readonly overrides?: ReadonlyMap<string, NoRemedyOverride>;
+  readonly unavailable: boolean;
+  readonly unavailableDetail?: string;
+}
+
+/** Outcome of {@link CpscListingService.getNoRemedyOverrideForRecall}. */
+export interface NoRemedyOverrideLookupResult {
+  readonly override?: NoRemedyOverride;
+  readonly unavailable: boolean;
+  readonly unavailableDetail?: string;
 }
 
 /** Outcome of {@link CpscListingService.getWarnings}. */
@@ -190,6 +269,11 @@ interface SnapshotMeta {
   readonly refreshedAt: number;
 }
 
+interface AlternateNumberEntry {
+  readonly canonicalNumbers: readonly string[];
+  readonly title?: string;
+}
+
 interface WarningsSnapshot extends SnapshotMeta {
   readonly data: readonly SafetyWarning[];
   readonly kind: 'warnings';
@@ -200,12 +284,21 @@ interface WarningLinksSnapshot extends SnapshotMeta {
   readonly kind: 'warning-links';
 }
 
-interface MissingRecallsSnapshot extends SnapshotMeta {
-  readonly data: readonly ListingRecall[];
-  readonly kind: 'missing-recalls';
+interface NoRemedyOverridesSnapshot extends SnapshotMeta {
+  readonly data: ReadonlyMap<string, NoRemedyOverride>;
+  readonly kind: 'no-remedy-overrides';
 }
 
-type ListingSnapshot = WarningsSnapshot | WarningLinksSnapshot | MissingRecallsSnapshot;
+interface MissingRecallsSnapshot extends SnapshotMeta {
+  readonly alternateNumbers: ReadonlyMap<string, AlternateNumberEntry>;
+  readonly data: readonly ListingRecall[];
+  readonly kind: 'missing-recalls';
+  readonly noRemedyOverrides: ReadonlyMap<string, NoRemedyOverride>;
+  readonly overriddenNoRemedyRecalls: readonly RawRecall[];
+}
+
+type ListingSnapshot =
+  WarningsSnapshot | WarningLinksSnapshot | NoRemedyOverridesSnapshot | MissingRecallsSnapshot;
 
 interface InFlightLoad<T> {
   readonly controller: AbortController;
@@ -221,10 +314,16 @@ type CsvFetchOutcome =
       readonly status: 200;
     };
 
+interface ApiTitleEntry {
+  readonly dateMs: number;
+  readonly raw: RawRecall;
+  readonly recallNumber: string;
+}
+
 interface ApiDedupIndex {
   readonly letteredBases: ReadonlySet<string>;
   readonly numbers: ReadonlySet<string>;
-  readonly titleDatesMs: ReadonlyMap<string, readonly number[]>;
+  readonly titleEntries: ReadonlyMap<string, readonly ApiTitleEntry[]>;
 }
 
 /** Formats validated calendar coordinates as ISO `YYYY-MM-DD`, returning `undefined` on invalid dates. */
@@ -294,7 +393,13 @@ function parseLastModifiedToIsoDate(header: string | undefined): string | undefi
  * lowercases, collapses whitespace, and trims. Runs in linear time.
  */
 export function normalizeNoticeTitleForDedup(title: string): string {
-  return normalizeText(title)
+  const preNormalized = title
+    .replace(WIN1252_ENTITY_PATTERN, (_match, dec: string | undefined, hex: string | undefined) => {
+      const code = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex ?? '', 16);
+      return WIN1252_DEDUP_CHARS.get(code) ?? '';
+    })
+    .replace(PAREN_TRADEMARK_PATTERN, '');
+  return normalizeText(preNormalized)
     .normalize('NFD')
     .replace(COMBINING_MARKS_PATTERN, '')
     .toLowerCase()
@@ -304,10 +409,94 @@ export function normalizeNoticeTitleForDedup(title: string): string {
 }
 
 /** Normalizes a CPSC recall number to compact lowercase (`"26-282"` → `"26282"`, `"99-003A"` → `"99003a"`). */
-function normalizeRecallNumber(raw: string): string | undefined {
+export function normalizeRecallNumber(raw: string): string | undefined {
   const match = RECALL_NUMBER_PATTERN.exec(raw);
   if (!match) return undefined;
   return `${match[1]}${match[2]}`.toLowerCase();
+}
+
+/**
+ * Synchronously resolves a static joint-announcement listing number (e.g. `"22-048"` or `"22048"`)
+ * to its canonical API recall numbers without touching CSV caches or the network.
+ */
+export function getJointAnnouncementRecalls(recallNumber: string): readonly string[] | undefined {
+  const canonical = normalizeRecallNumber(recallNumber);
+  return canonical ? JOINT_ANNOUNCEMENT_RECALLS.get(canonical) : undefined;
+}
+
+/**
+ * Formats the plain-text `data_quality_notes` provenance entry when a requested listing number
+ * resolved to a different canonical recall number in the primary CPSC recall feed.
+ */
+export function formatAlternateRecallNumberNote(
+  requestedNumber: string,
+  canonicalNumber: string,
+): string {
+  return `Requested number "${requestedNumber}" appears in CPSC's recall listing under this recall's title and date; the primary CPSC recall feed carries it as "${canonicalNumber}".`;
+}
+
+/** True when a primary `RawRecall` already carries `"No Remedy Available"` in `RemedyOptions`. */
+function hasNoRemedyAvailable(raw: RawRecall): boolean {
+  return raw.RemedyOptions.some(
+    (entry) => entry.Option.trim().toLowerCase() === NO_REMEDY_AVAILABLE_LOWER,
+  );
+}
+
+/** Builds the plain-text `data_quality_notes` entry for an applied withdrawn-remedy override. */
+function buildNoRemedyOverrideNote(override: NoRemedyOverride, raw: RawRecall): string {
+  const updated = override.listingDate ? ` (updated ${override.listingDate})` : '';
+  const base = `CPSC's recall listing${updated} marks this recall's remedy as no longer available; remedy_options reflect the listing while primary remedy instructions are preserved.`;
+  const listingRemedy = override.remedyText.trim();
+  if (!listingRemedy) return base;
+  const primaryRemedy = raw.Remedies.map((r) => r.Name)
+    .filter(Boolean)
+    .join(' ');
+  if (normalizeNoticeTitleForDedup(listingRemedy) === normalizeNoticeTitleForDedup(primaryRemedy)) {
+    return base;
+  }
+  return `${base} Listing remedy text: ${listingRemedy}`;
+}
+
+/**
+ * Applies a listing-sourced `"No Remedy Available"` override to a primary `RawRecall`
+ * when `(recallNumber, normalizedTitle)` match and the primary record does not already
+ * carry `"No Remedy Available"`.
+ *
+ * Returns a shallow clone replacing only `RemedyOptions` (preserving primary `Remedies`,
+ * `ConsumerContact`, `LastPublishDate`, `URL`, and all other fields verbatim) plus a
+ * plain-text `data_quality_notes` string that callers must Markdown-escape in `content[]`.
+ */
+export function applyNoRemedyOverride(
+  raw: RawRecall,
+  override: NoRemedyOverride | ReadonlyMap<string, NoRemedyOverride> | undefined,
+): NoRemedyOverrideApplication {
+  if (!override || hasNoRemedyAvailable(raw)) return { applied: false, recall: raw };
+  const canonical = normalizeRecallNumber(raw.RecallNumber);
+  if (!canonical) return { applied: false, recall: raw };
+
+  const resolved = 'get' in override ? override.get(canonical) : override;
+  if (!resolved || resolved.recallNumber !== canonical) {
+    return { applied: false, recall: raw };
+  }
+  if (!resolved.remedyOptions.includes(NO_REMEDY_AVAILABLE)) {
+    return { applied: false, recall: raw };
+  }
+  if (
+    !resolved.normalizedTitle ||
+    normalizeNoticeTitleForDedup(raw.Title) !== resolved.normalizedTitle
+  ) {
+    return { applied: false, recall: raw };
+  }
+
+  const updated: RawRecall = {
+    ...raw,
+    RemedyOptions: resolved.remedyOptions.map((option) => ({ Option: option })),
+  };
+  return {
+    applied: true,
+    recall: updated,
+    note: buildNoRemedyOverrideNote(resolved, raw),
+  };
 }
 
 /** Normalizes a CPSC product safety warning number to compact 5 digits (`"27-155"` → `"27155"`). */
@@ -371,7 +560,7 @@ function buildMissingRecallSourceNote(fileDate: string | undefined): string {
 function buildApiDedupIndex(apiRecalls: readonly RawRecall[]): ApiDedupIndex {
   const numbers = new Set<string>();
   const letteredBases = new Set<string>();
-  const titleDatesMs = new Map<string, number[]>();
+  const titleEntries = new Map<string, ApiTitleEntry[]>();
 
   for (const recall of apiRecalls) {
     const number = recall.RecallNumber.trim().toLowerCase();
@@ -382,14 +571,44 @@ function buildApiDedupIndex(apiRecalls: readonly RawRecall[]): ApiDedupIndex {
     }
     const normalizedTitle = normalizeNoticeTitleForDedup(recall.Title);
     const dateMs = isoDateToUtcMs(recall.RecallDate);
-    if (normalizedTitle && Number.isFinite(dateMs)) {
-      const dates = titleDatesMs.get(normalizedTitle);
-      if (dates) dates.push(dateMs);
-      else titleDatesMs.set(normalizedTitle, [dateMs]);
+    if (number && normalizedTitle && Number.isFinite(dateMs)) {
+      const entry: ApiTitleEntry = { dateMs, raw: recall, recallNumber: number };
+      const entries = titleEntries.get(normalizedTitle);
+      if (entries) entries.push(entry);
+      else titleEntries.set(normalizedTitle, [entry]);
     }
   }
 
-  return { numbers, letteredBases, titleDatesMs };
+  return { numbers, letteredBases, titleEntries };
+}
+
+/**
+ * Returns distinct canonical API recalls whose exact normalized title matches `title`
+ * within ±30 days of `isoDate`, sorted ascending by canonical recall number.
+ */
+function findTitleMatchingApiRecalls(
+  isoDate: string,
+  title: string,
+  apiIndex: ApiDedupIndex,
+): ApiTitleEntry[] {
+  const normalizedTitle = normalizeNoticeTitleForDedup(title);
+  if (!normalizedTitle) return [];
+  const candidateMs = isoDateToUtcMs(isoDate);
+  if (!Number.isFinite(candidateMs)) return [];
+
+  const entries = apiIndex.titleEntries.get(normalizedTitle);
+  if (!entries) return [];
+
+  const byNumber = new Map<string, ApiTitleEntry>();
+  for (const entry of entries) {
+    if (
+      Math.abs(entry.dateMs - candidateMs) <= DEDUP_WINDOW_MS &&
+      !byNumber.has(entry.recallNumber)
+    ) {
+      byNumber.set(entry.recallNumber, entry);
+    }
+  }
+  return [...byNumber.values()].sort((a, b) => compareAsc(a.recallNumber, b.recallNumber));
 }
 
 /** True when a candidate recall is already covered by `apiIndex`. */
@@ -402,14 +621,7 @@ function isCoveredByApiIndex(
   const lower = canonicalNumber.toLowerCase();
   if (apiIndex.numbers.has(lower)) return true;
   if (lower.length === 5 && apiIndex.letteredBases.has(lower)) return true;
-
-  const normalizedTitle = normalizeNoticeTitleForDedup(title);
-  if (!normalizedTitle) return false;
-  const candidateMs = isoDateToUtcMs(isoDate);
-  if (!Number.isFinite(candidateMs)) return false;
-
-  const apiDates = apiIndex.titleDatesMs.get(normalizedTitle);
-  return apiDates?.some((ms) => Math.abs(ms - candidateMs) <= DEDUP_WINDOW_MS) ?? false;
+  return findTitleMatchingApiRecalls(isoDate, title, apiIndex).length > 0;
 }
 
 /**
@@ -473,7 +685,7 @@ function parseRecallCandidateRow(
   fileDate: string | undefined,
 ): ListingRecall | undefined {
   const recallNumber = normalizeRecallNumber(cleanCell(row, colIndex, 'Recall Number'));
-  if (!recallNumber || EXCLUDED_JOINT_ANNOUNCEMENTS.has(recallNumber)) return undefined;
+  if (!recallNumber || JOINT_ANNOUNCEMENT_RECALLS.has(recallNumber)) return undefined;
 
   const recallDate = parseCsvDate(cleanCell(row, colIndex, 'Date'));
   if (!recallDate) return undefined;
@@ -555,33 +767,153 @@ function extractWarningLinks(
   return links;
 }
 
-/** Computes surviving missing recalls from parsed `recalls_recall_listing.csv` rows vs API recalls. */
-function diffMissingRecalls(
+/** Extracts lightweight `No Remedy Available` override metadata from `recalls_recall_listing.csv`. */
+function extractNoRemedyOverrides(
+  rows: readonly string[][],
+  colIndex: ReadonlyMap<string, number>,
+  fileDate: string | undefined,
+): Map<string, NoRemedyOverride> {
+  const overrides = new Map<string, NoRemedyOverride>();
+  if (
+    !colIndex.has('Recall Number') ||
+    !colIndex.has('Recall Heading') ||
+    !colIndex.has('Remedy Type')
+  ) {
+    return overrides;
+  }
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row) continue;
+    const recallNumber = normalizeRecallNumber(cleanCell(row, colIndex, 'Recall Number'));
+    if (!recallNumber || overrides.has(recallNumber)) continue;
+
+    const remedyOptions = parseRemedyOptions(cleanCell(row, colIndex, 'Remedy Type'));
+    if (!remedyOptions.includes(NO_REMEDY_AVAILABLE)) continue;
+
+    const normalizedTitle = normalizeNoticeTitleForDedup(
+      cleanCell(row, colIndex, 'Recall Heading'),
+    );
+    if (!normalizedTitle) continue;
+
+    const remedyText = cleanCell(row, colIndex, 'Remedy');
+    overrides.set(recallNumber, {
+      recallNumber,
+      normalizedTitle,
+      remedyOptions,
+      remedyText,
+      ...(fileDate !== undefined ? { listingDate: fileDate } : {}),
+    });
+  }
+  return overrides;
+}
+
+/** Collects raw primary API recalls whose `(number, normalizedTitle)` matches a CSV `No Remedy Available` override while primary lacks it. */
+function collectOverriddenNoRemedyRecalls(
+  apiRecalls: readonly RawRecall[],
+  noRemedyOverrides: ReadonlyMap<string, NoRemedyOverride>,
+): RawRecall[] {
+  if (noRemedyOverrides.size === 0) return [];
+  const seen = new Set<string>();
+  const matched: RawRecall[] = [];
+
+  for (const raw of apiRecalls) {
+    const canonical = normalizeRecallNumber(raw.RecallNumber);
+    if (!canonical || seen.has(canonical) || hasNoRemedyAvailable(raw)) continue;
+    const override = noRemedyOverrides.get(canonical);
+    if (!override?.normalizedTitle) continue;
+    if (normalizeNoticeTitleForDedup(raw.Title) !== override.normalizedTitle) continue;
+    seen.add(canonical);
+    matched.push(raw);
+  }
+  return matched;
+}
+
+/**
+ * Computes surviving missing recalls, ±30-day listing-to-API alternate recall numbers,
+ * and raw primary recalls affected by CSV `"No Remedy Available"` overrides.
+ */
+function computeMissingRecalls(
   rows: readonly string[][],
   colIndex: ReadonlyMap<string, number>,
   apiRecalls: readonly RawRecall[],
+  noRemedyOverrides: ReadonlyMap<string, NoRemedyOverride>,
   fileDate: string | undefined,
-): ListingRecall[] {
+): {
+  readonly alternateNumbers: Map<string, AlternateNumberEntry>;
+  readonly overriddenNoRemedyRecalls: RawRecall[];
+  readonly recalls: ListingRecall[];
+} {
   const apiIndex = buildApiDedupIndex(apiRecalls);
   const seen = new Set<string>();
   const kept: ListingRecall[] = [];
+  const alternateNumbers = new Map<string, AlternateNumberEntry>();
 
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     if (!row) continue;
     const candidate = parseRecallCandidateRow(row, colIndex, fileDate);
     if (!candidate || seen.has(candidate.recallNumber)) continue;
-    if (
-      isCoveredByApiIndex(candidate.recallNumber, candidate.recallDate, candidate.title, apiIndex)
-    ) {
+
+    const recallNumber = candidate.recallNumber;
+    if (apiIndex.numbers.has(recallNumber)) continue;
+    if (recallNumber.length === 5 && apiIndex.letteredBases.has(recallNumber)) continue;
+
+    const titleMatches = findTitleMatchingApiRecalls(
+      candidate.recallDate,
+      candidate.title,
+      apiIndex,
+    );
+    if (titleMatches.length > 0) {
+      const existing = alternateNumbers.get(recallNumber);
+      if (existing) {
+        const merged = new Set<string>(existing.canonicalNumbers);
+        for (const match of titleMatches) merged.add(match.recallNumber);
+        const sorted = [...merged].sort(compareAsc);
+        alternateNumbers.set(recallNumber, {
+          canonicalNumbers: sorted,
+          ...(sorted.length === 1 && existing.title !== undefined ? { title: existing.title } : {}),
+        });
+      } else {
+        const sorted = titleMatches.map((match) => match.recallNumber);
+        const singleTitle = titleMatches.length === 1 ? titleMatches[0]?.raw.Title : undefined;
+        alternateNumbers.set(recallNumber, {
+          canonicalNumbers: sorted,
+          ...(singleTitle !== undefined ? { title: singleTitle } : {}),
+        });
+      }
       continue;
     }
-    seen.add(candidate.recallNumber);
+
+    seen.add(recallNumber);
+    alternateNumbers.delete(recallNumber);
     kept.push(candidate);
   }
 
   kept.sort(compareListingRecallsNewestFirst);
-  return kept;
+  const overriddenNoRemedyRecalls = collectOverriddenNoRemedyRecalls(apiRecalls, noRemedyOverrides);
+  return { recalls: kept, alternateNumbers, overriddenNoRemedyRecalls };
+}
+
+/** Resolves a normalized recall number against a cached {@link MissingRecallsSnapshot}. */
+function lookupCachedListingRecall(
+  snapshot: MissingRecallsSnapshot,
+  canonical: string,
+): ListingRecallLookupResult | undefined {
+  const missingMatch = snapshot.data.find((r) => r.recallNumber === canonical);
+  if (missingMatch) return { kind: 'missing', recall: missingMatch };
+
+  const alias = snapshot.alternateNumbers.get(canonical);
+  if (!alias || alias.canonicalNumbers.length === 0) return undefined;
+  const [singleNumber] = alias.canonicalNumbers;
+  if (alias.canonicalNumbers.length === 1 && singleNumber !== undefined) {
+    return {
+      kind: 'alias_single',
+      canonicalNumber: singleNumber,
+      ...(alias.title !== undefined ? { title: alias.title } : {}),
+    };
+  }
+  return { kind: 'alias_multiple', canonicalNumbers: [...alias.canonicalNumbers] };
 }
 
 /** Parses `product_safety_warning_listing.csv` rows into normalized, newest-first warnings. */
@@ -719,9 +1051,9 @@ function awaitWithLimit<T>(
 /**
  * Shared conditional loader for CPSC recall and product safety warning CSV listings.
  *
- * Keeps only lightweight derived snapshots (`warnings`, `warning-links`, `missing-recalls`)
- * inside a `BoundedCache` with `If-Modified-Since` 304 revalidation and service-owned
- * single-flight refresh controllers torn down cleanly in {@link shutdown}.
+ * Keeps only lightweight derived snapshots (`warnings`, `warning-links`, `no-remedy-overrides`,
+ * `missing-recalls`) inside a `BoundedCache` with `If-Modified-Since` 304 revalidation and
+ * service-owned single-flight refresh controllers torn down cleanly in {@link shutdown}.
  */
 export class CpscListingService {
   private readonly cache = new BoundedCache<ListingSnapshot>({
@@ -744,84 +1076,79 @@ export class CpscListingService {
   }
 
   /**
-   * Returns missing recalls for list/search merging.
+   * Returns missing recalls, withdrawn-remedy overrides, and affected primary recalls for
+   * list/search merging.
    *
    * Fresh snapshots return immediately; stale snapshots return stale data immediately
    * while kicking off a single-flight `If-Modified-Since` revalidation; cold calls wait
    * up to `coldDiffWaitMs` before degrading cleanly while ALWAYS rethrowing caller abort.
+   * Even when degraded, returns cached CSV-only `noRemedyOverrides` if already loaded.
    */
   async getMissingRecallsForList(ctx: Context): Promise<MissingRecallsResult> {
-    throwIfAborted(ctx.signal);
-
-    const cached = this.getSnapshot<MissingRecallsSnapshot>(CACHE_KEYS.missingRecalls);
-    if (cached) {
-      if (!this.isFresh(cached) && !runtimeCaps.isWorkerLike) {
-        this.startMissingRecallsRefresh(cached, ctx);
-      }
-      return {
-        recalls: cached.data,
-        ...(cached.fileDate !== undefined ? { listingDate: cached.fileDate } : {}),
-      };
+    const result = await this.loadWithColdWait<MissingRecallsSnapshot>(
+      CACHE_KEYS.missingRecalls,
+      (cached) => this.startMissingRecallsRefresh(cached, ctx),
+      this.coldDiffWaitMs,
+      'Cold listing diff wait elapsed.',
+      ctx,
+    );
+    if (result.kind === 'timeout') {
+      return this.buildDegradedMissingRecallsResult(
+        'loading',
+        'Supplemental CPSC recall listing is still loading; results reflect the primary CPSC recall feed only.',
+      );
     }
-
-    const load = this.startMissingRecallsRefresh(undefined, ctx);
-    try {
-      const outcome = await awaitWithLimit(load.promise, ctx.signal, this.coldDiffWaitMs);
-      if (outcome.kind === 'timeout') {
-        if (runtimeCaps.isWorkerLike) {
-          load.controller.abort(new DOMException('Cold listing diff wait elapsed.', 'AbortError'));
-        }
-        return {
-          recalls: [],
-          degradedReason: 'loading',
-          degradedDetail:
-            'Supplemental CPSC recall listing is still loading; results reflect the primary CPSC recall feed only.',
-        };
-      }
-      return {
-        recalls: outcome.value.data,
-        ...(outcome.value.fileDate !== undefined ? { listingDate: outcome.value.fileDate } : {}),
-      };
-    } catch (err) {
-      if (ctx.signal?.aborted) throw err;
-      return {
-        recalls: [],
-        degradedReason: 'unavailable',
-        degradedDetail: err instanceof Error ? err.message : String(err),
-      };
+    if (result.kind === 'error') {
+      return this.buildDegradedMissingRecallsResult('unavailable', result.detail);
     }
+    return {
+      recalls: result.snapshot.data,
+      noRemedyOverrides: result.snapshot.noRemedyOverrides,
+      overriddenNoRemedyRecalls: result.snapshot.overriddenNoRemedyRecalls,
+      ...(result.snapshot.fileDate !== undefined ? { listingDate: result.snapshot.fileDate } : {}),
+    };
   }
 
   /**
-   * Resolves one recall absent from the primary Recall API by recall number.
+   * Resolves one recall number absent from the primary Recall API against CPSC's recall listing.
    *
-   * Rejects `EXCLUDED_JOINT_ANNOUNCEMENTS` with zero upstream calls, reuses fresh or
-   * matching stale snapshots, awaits revalidation on stale misses, and on cold misses
-   * fetches `recalls_recall_listing.csv` plus ONE targeted ±30-day Recall API query.
+   * Resolves static {@link JOINT_ANNOUNCEMENT_RECALLS} synchronously with zero upstream calls,
+   * reuses fresh or matching stale snapshots (both missing recalls and ±30-day alternate numbers),
+   * awaits revalidation on stale misses, and on cold misses fetches `recalls_recall_listing.csv`
+   * plus ONE targeted ±30-day Recall API query — reusing the fetched `RawRecall` directly for
+   * 1-to-1 alternate numbers so callers issue zero extra API requests.
    * Throws on upstream failure or caller abort so callers never confuse outages with misses.
    */
-  async lookupMissingRecall(recallNumber: string, ctx: Context): Promise<ListingRecall | null> {
+  async lookupListingRecall(
+    recallNumber: string,
+    ctx: Context,
+  ): Promise<ListingRecallLookupResult> {
     throwIfAborted(ctx.signal);
 
     const canonical = normalizeRecallNumber(recallNumber);
-    if (!canonical || EXCLUDED_JOINT_ANNOUNCEMENTS.has(canonical)) return null;
+    if (!canonical) return { kind: 'none' };
+
+    const jointTargets = JOINT_ANNOUNCEMENT_RECALLS.get(canonical);
+    if (jointTargets) {
+      return { kind: 'alias_multiple', canonicalNumbers: [...jointTargets] };
+    }
 
     const cached = this.getSnapshot<MissingRecallsSnapshot>(CACHE_KEYS.missingRecalls);
     if (cached) {
-      const match = cached.data.find((r) => r.recallNumber === canonical) ?? null;
-      if (this.isFresh(cached)) return match;
+      const hit = lookupCachedListingRecall(cached, canonical);
+      if (this.isFresh(cached)) return hit ?? { kind: 'none' };
 
-      if (match) {
+      if (hit) {
         if (!runtimeCaps.isWorkerLike) {
           this.startMissingRecallsRefresh(cached, ctx);
         }
-        return match;
+        return hit;
       }
 
       const load = this.startMissingRecallsRefresh(cached, ctx);
       try {
         const { value } = await awaitWithLimit(load.promise, ctx.signal);
-        return value.data.find((r) => r.recallNumber === canonical) ?? null;
+        return lookupCachedListingRecall(value, canonical) ?? { kind: 'none' };
       } catch (err) {
         if (ctx.signal?.aborted && runtimeCaps.isWorkerLike) {
           load.controller.abort(abortReasonOf(ctx.signal));
@@ -830,7 +1157,7 @@ export class CpscListingService {
       }
     }
 
-    // Cold path: download the recall listing CSV once, update warning-links, discard 10k rows.
+    // Cold path: download the recall listing CSV once, update warning-links & no-remedy-overrides, discard 10k rows.
     const csv = await this.fetchCsv(
       RECALLS_LISTING_URL,
       RECALLS_REQUIRED_COLUMNS,
@@ -844,11 +1171,7 @@ export class CpscListingService {
     }
 
     const fileDate = parseLastModifiedToIsoDate(csv.lastModified);
-    this.storeWarningLinksSnapshot(
-      extractWarningLinks(csv.rows, csv.colIndex),
-      csv.lastModified,
-      fileDate,
-    );
+    this.storeRecallsCsvSnapshots(csv.rows, csv.colIndex, csv.lastModified, fileDate);
 
     let candidate: ListingRecall | undefined;
     for (let i = 1; i < csv.rows.length; i++) {
@@ -864,7 +1187,7 @@ export class CpscListingService {
       }
     }
 
-    if (!candidate) return null;
+    if (!candidate) return { kind: 'none' };
 
     // Verify candidate against ONE targeted ±30-day Recall API query.
     const nearbyRecalls = await this.getRecallService().search(
@@ -875,13 +1198,114 @@ export class CpscListingService {
       ctx,
     );
     const apiIndex = buildApiDedupIndex(nearbyRecalls);
-    if (
-      isCoveredByApiIndex(candidate.recallNumber, candidate.recallDate, candidate.title, apiIndex)
-    ) {
-      return null;
+    if (apiIndex.numbers.has(canonical)) return { kind: 'none' };
+    if (canonical.length === 5 && apiIndex.letteredBases.has(canonical)) return { kind: 'none' };
+
+    const titleMatches = findTitleMatchingApiRecalls(
+      candidate.recallDate,
+      candidate.title,
+      apiIndex,
+    );
+    const [singleMatch] = titleMatches;
+    if (titleMatches.length === 1 && singleMatch !== undefined) {
+      return {
+        kind: 'alias_single',
+        canonicalNumber: singleMatch.recallNumber,
+        title: singleMatch.raw.Title,
+        rawRecall: singleMatch.raw,
+      };
+    }
+    if (titleMatches.length > 1) {
+      return {
+        kind: 'alias_multiple',
+        canonicalNumbers: titleMatches.map((match) => match.recallNumber),
+      };
     }
 
-    return structuredClone(candidate);
+    return { kind: 'missing', recall: structuredClone(candidate) };
+  }
+
+  /**
+   * Resolves one truly missing recall absent from the primary Recall API by recall number.
+   *
+   * Prefer {@link lookupListingRecall} when callers also distinguish 1-to-1 and 1-to-many
+   * listing-vs-API alternate recall numbers.
+   */
+  async lookupMissingRecall(recallNumber: string, ctx: Context): Promise<ListingRecall | null> {
+    const outcome = await this.lookupListingRecall(recallNumber, ctx);
+    return outcome.kind === 'missing' ? outcome.recall : null;
+  }
+
+  /**
+   * Fast CSV-only loader for `"No Remedy Available"` overrides (`recalls_recall_listing.csv` only,
+   * never triggering the full Recall API diff).
+   *
+   * Returns fresh or stale snapshots immediately (revalidating stale snapshots in the background
+   * with `If-Modified-Since`), waits up to `coldDiffWaitMs` when cold, degrades cleanly on timeout
+   * or CSV error, and ALWAYS rethrows caller abort.
+   */
+  async getNoRemedyOverrides(ctx: Context): Promise<NoRemedyOverridesResult> {
+    const result = await this.loadWithColdWait<NoRemedyOverridesSnapshot>(
+      CACHE_KEYS.noRemedyOverrides,
+      (cached) => this.startNoRemedyOverridesRefresh(cached, ctx),
+      this.coldDiffWaitMs,
+      'Cold recall listing overrides wait elapsed.',
+      ctx,
+    );
+    if (result.kind === 'timeout') {
+      return {
+        unavailable: true,
+        unavailableDetail: 'CPSC recall listing is still loading.',
+      };
+    }
+    if (result.kind === 'error') {
+      return {
+        unavailable: true,
+        unavailableDetail: result.detail,
+      };
+    }
+    return {
+      overrides: result.snapshot.data,
+      ...(result.snapshot.fileDate !== undefined ? { listingDate: result.snapshot.fileDate } : {}),
+      unavailable: false,
+    };
+  }
+
+  /**
+   * Checks CPSC's recall listing for a `"No Remedy Available"` override matching `raw`.
+   *
+   * Skips all listing I/O when `raw` already carries `"No Remedy Available"`. Otherwise reads
+   * only the CSV-only `no-remedy-overrides` snapshot under `coldDiffWaitMs` (never blocking on
+   * the full Recall API diff), rethrows caller aborts, and degrades cleanly on timeout or error.
+   */
+  async getNoRemedyOverrideForRecall(
+    raw: RawRecall,
+    ctx: Context,
+  ): Promise<NoRemedyOverrideLookupResult> {
+    throwIfAborted(ctx.signal);
+
+    if (hasNoRemedyAvailable(raw)) return { unavailable: false };
+    const canonical = normalizeRecallNumber(raw.RecallNumber);
+    if (!canonical) return { unavailable: false };
+
+    const result = await this.getNoRemedyOverrides(ctx);
+    if (result.unavailable) {
+      return {
+        unavailable: true,
+        ...(result.unavailableDetail !== undefined
+          ? { unavailableDetail: result.unavailableDetail }
+          : {}),
+      };
+    }
+
+    const candidate = result.overrides?.get(canonical);
+    if (
+      !candidate?.normalizedTitle ||
+      normalizeNoticeTitleForDedup(raw.Title) !== candidate.normalizedTitle
+    ) {
+      return { unavailable: false };
+    }
+    return { override: candidate, unavailable: false };
   }
 
   /**
@@ -955,48 +1379,32 @@ export class CpscListingService {
    * up to `coldWarningsWaitMs` when cold, and degrades cleanly while rethrowing caller abort.
    */
   async getWarningsForRecallCount(ctx: Context): Promise<WarningsCountResult> {
-    throwIfAborted(ctx.signal);
-
-    const cached = this.getSnapshot<WarningsSnapshot>(CACHE_KEYS.warnings);
-    if (cached) {
-      if (!this.isFresh(cached) && !runtimeCaps.isWorkerLike) {
-        this.startWarningsRefresh(cached, ctx);
-      }
-      return {
-        warnings: cached.data,
-        ...(cached.fileDate !== undefined ? { listingDate: cached.fileDate } : {}),
-        unavailable: false,
-      };
-    }
-
-    const load = this.startWarningsRefresh(undefined, ctx);
-    try {
-      const outcome = await awaitWithLimit(load.promise, ctx.signal, this.coldWarningsWaitMs);
-      if (outcome.kind === 'timeout') {
-        if (runtimeCaps.isWorkerLike) {
-          load.controller.abort(
-            new DOMException('Cold warnings listing wait elapsed.', 'AbortError'),
-          );
-        }
-        return {
-          warnings: [],
-          unavailable: true,
-          unavailableDetail: 'CPSC product safety warning listing is still loading.',
-        };
-      }
-      return {
-        warnings: outcome.value.data,
-        ...(outcome.value.fileDate !== undefined ? { listingDate: outcome.value.fileDate } : {}),
-        unavailable: false,
-      };
-    } catch (err) {
-      if (ctx.signal?.aborted) throw err;
+    const result = await this.loadWithColdWait<WarningsSnapshot>(
+      CACHE_KEYS.warnings,
+      (cached) => this.startWarningsRefresh(cached, ctx),
+      this.coldWarningsWaitMs,
+      'Cold warnings listing wait elapsed.',
+      ctx,
+    );
+    if (result.kind === 'timeout') {
       return {
         warnings: [],
         unavailable: true,
-        unavailableDetail: err instanceof Error ? err.message : String(err),
+        unavailableDetail: 'CPSC product safety warning listing is still loading.',
       };
     }
+    if (result.kind === 'error') {
+      return {
+        warnings: [],
+        unavailable: true,
+        unavailableDetail: result.detail,
+      };
+    }
+    return {
+      warnings: result.snapshot.data,
+      ...(result.snapshot.fileDate !== undefined ? { listingDate: result.snapshot.fileDate } : {}),
+      unavailable: false,
+    };
   }
 
   /** Looks up one numbered warning by 5-digit (or hyphenated `YY-NNN`) warning number. */
@@ -1047,6 +1455,28 @@ export class CpscListingService {
     return Date.now() - snapshot.refreshedAt < this.freshnessTtlMs;
   }
 
+  private buildDegradedMissingRecallsResult(
+    degradedReason: MissingRecallsDegradedReason,
+    degradedDetail: string,
+  ): MissingRecallsResult {
+    const cachedOverrides = this.getSnapshot<NoRemedyOverridesSnapshot>(
+      CACHE_KEYS.noRemedyOverrides,
+    );
+    return {
+      recalls: [],
+      degradedReason,
+      degradedDetail,
+      ...(cachedOverrides !== undefined
+        ? {
+            noRemedyOverrides: cachedOverrides.data,
+            ...(cachedOverrides.fileDate !== undefined
+              ? { listingDate: cachedOverrides.fileDate }
+              : {}),
+          }
+        : {}),
+    };
+  }
+
   private storeWarningLinksSnapshot(
     links: Map<string, string>,
     lastModified: string | undefined,
@@ -1061,6 +1491,88 @@ export class CpscListingService {
     };
     this.cache.set(CACHE_KEYS.warningLinks, snapshot);
     return snapshot;
+  }
+
+  private storeNoRemedyOverridesSnapshot(
+    overrides: Map<string, NoRemedyOverride>,
+    lastModified: string | undefined,
+    fileDate: string | undefined,
+  ): NoRemedyOverridesSnapshot {
+    const snapshot: NoRemedyOverridesSnapshot = {
+      kind: 'no-remedy-overrides',
+      ...(lastModified !== undefined ? { lastModified } : {}),
+      ...(fileDate !== undefined ? { fileDate } : {}),
+      refreshedAt: Date.now(),
+      // structuredClone detaches short field slices from the raw 18.6 MB CSV string.
+      data: structuredClone(overrides),
+    };
+    this.cache.set(CACHE_KEYS.noRemedyOverrides, snapshot);
+    return snapshot;
+  }
+
+  /** Updates both lightweight CSV-only snapshots from one HTTP 200 `recalls_recall_listing.csv` body. */
+  private storeRecallsCsvSnapshots(
+    rows: readonly string[][],
+    colIndex: ReadonlyMap<string, number>,
+    lastModified: string | undefined,
+    fileDate: string | undefined,
+  ): {
+    readonly noRemedyOverrides: NoRemedyOverridesSnapshot;
+    readonly warningLinks: WarningLinksSnapshot;
+  } {
+    const warningLinks = this.storeWarningLinksSnapshot(
+      extractWarningLinks(rows, colIndex),
+      lastModified,
+      fileDate,
+    );
+    const noRemedyOverrides = this.storeNoRemedyOverridesSnapshot(
+      extractNoRemedyOverrides(rows, colIndex, fileDate),
+      lastModified,
+      fileDate,
+    );
+    return { warningLinks, noRemedyOverrides };
+  }
+
+  /**
+   * Returns a cached snapshot immediately (kicking off background revalidation when stale
+   * outside worker-like runtimes), or waits up to `waitMs` on a cold load while always
+   * rethrowing caller cancellation.
+   */
+  private async loadWithColdWait<T extends ListingSnapshot>(
+    key: DatasetKey,
+    startRefresh: (cached: T | undefined) => InFlightLoad<T>,
+    waitMs: number,
+    timeoutMessage: string,
+    ctx: Context,
+  ): Promise<
+    | { readonly kind: 'ok'; readonly snapshot: T }
+    | { readonly kind: 'timeout' }
+    | { readonly kind: 'error'; readonly detail: string }
+  > {
+    throwIfAborted(ctx.signal);
+
+    const cached = this.getSnapshot<T>(key);
+    if (cached) {
+      if (!this.isFresh(cached) && !runtimeCaps.isWorkerLike) {
+        startRefresh(cached);
+      }
+      return { kind: 'ok', snapshot: cached };
+    }
+
+    const load = startRefresh(undefined);
+    try {
+      const outcome = await awaitWithLimit(load.promise, ctx.signal, waitMs);
+      if (outcome.kind === 'timeout') {
+        if (runtimeCaps.isWorkerLike) {
+          load.controller.abort(new DOMException(timeoutMessage, 'AbortError'));
+        }
+        return { kind: 'timeout' };
+      }
+      return { kind: 'ok', snapshot: outcome.value };
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      return { kind: 'error', detail: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   private async ensureSnapshot<T extends ListingSnapshot>(
@@ -1224,11 +1736,40 @@ export class CpscListingService {
         }
 
         const fileDate = parseLastModifiedToIsoDate(csv.lastModified);
-        return this.storeWarningLinksSnapshot(
-          extractWarningLinks(csv.rows, csv.colIndex),
-          csv.lastModified,
-          fileDate,
+        return this.storeRecallsCsvSnapshots(csv.rows, csv.colIndex, csv.lastModified, fileDate)
+          .warningLinks;
+      },
+    );
+  }
+
+  private startNoRemedyOverridesRefresh(
+    cached: NoRemedyOverridesSnapshot | undefined,
+    ctx: Context,
+  ): InFlightLoad<NoRemedyOverridesSnapshot> {
+    return this.getOrStartInFlight<NoRemedyOverridesSnapshot>(
+      CACHE_KEYS.noRemedyOverrides,
+      async (loadSignal) => {
+        const csv = await this.fetchCsv(
+          RECALLS_LISTING_URL,
+          RECALLS_REQUIRED_COLUMNS,
+          cached?.lastModified,
+          loadSignal,
+          ctx,
+          'CPSC recall listing withdrawn-remedy overrides read',
         );
+
+        if (csv.status === 304) {
+          return this.refreshCachedSnapshot(
+            CACHE_KEYS.noRemedyOverrides,
+            cached,
+            csv.lastModified,
+            'CPSC recall listing',
+          );
+        }
+
+        const fileDate = parseLastModifiedToIsoDate(csv.lastModified);
+        return this.storeRecallsCsvSnapshots(csv.rows, csv.colIndex, csv.lastModified, fileDate)
+          .noRemedyOverrides;
       },
     );
   }
@@ -1250,17 +1791,28 @@ export class CpscListingService {
         );
 
         if (csv.status === 304) {
-          return this.refreshCachedSnapshot(
+          const refreshed = this.refreshCachedSnapshot(
             CACHE_KEYS.missingRecalls,
             cached,
             csv.lastModified,
             'CPSC recall listing',
           );
+          this.cache.set(CACHE_KEYS.noRemedyOverrides, {
+            kind: 'no-remedy-overrides',
+            ...(refreshed.lastModified !== undefined
+              ? { lastModified: refreshed.lastModified }
+              : {}),
+            ...(refreshed.fileDate !== undefined ? { fileDate: refreshed.fileDate } : {}),
+            refreshedAt: refreshed.refreshedAt,
+            data: refreshed.noRemedyOverrides,
+          });
+          return refreshed;
         }
 
         const fileDate = parseLastModifiedToIsoDate(csv.lastModified);
-        this.storeWarningLinksSnapshot(
-          extractWarningLinks(csv.rows, csv.colIndex),
+        const { noRemedyOverrides } = this.storeRecallsCsvSnapshots(
+          csv.rows,
+          csv.colIndex,
           csv.lastModified,
           fileDate,
         );
@@ -1269,15 +1821,24 @@ export class CpscListingService {
           { RecallDateStart: '1970-01-01' },
           withContextSignal(ctx, loadSignal),
         );
-        const missing = diffMissingRecalls(csv.rows, csv.colIndex, apiRecalls, fileDate);
+        const { recalls, alternateNumbers, overriddenNoRemedyRecalls } = computeMissingRecalls(
+          csv.rows,
+          csv.colIndex,
+          apiRecalls,
+          noRemedyOverrides.data,
+          fileDate,
+        );
 
         const snapshot: MissingRecallsSnapshot = {
           kind: 'missing-recalls',
           ...(csv.lastModified !== undefined ? { lastModified: csv.lastModified } : {}),
           ...(fileDate !== undefined ? { fileDate } : {}),
           refreshedAt: Date.now(),
-          // structuredClone detaches short slices so GC frees the 18.6 MB raw CSV string immediately.
-          data: structuredClone(missing),
+          // structuredClone detaches slices so GC frees the 18.6 MB CSV and 28 MB API responses.
+          data: structuredClone(recalls),
+          alternateNumbers: structuredClone(alternateNumbers),
+          noRemedyOverrides: noRemedyOverrides.data,
+          overriddenNoRemedyRecalls: structuredClone(overriddenNoRemedyRecalls),
         };
         this.cache.set(CACHE_KEYS.missingRecalls, snapshot);
         return snapshot;

@@ -102,8 +102,12 @@ vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
 }));
 
 import {
+  formatAlternateRecallNumberNote,
   getCpscListingService,
   type ListingRecall,
+  NO_REMEDY_LISTING_UNAVAILABLE_NOTE,
+  type NoRemedyOverride,
+  normalizeNoticeTitleForDedup,
   type SafetyWarning,
 } from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
@@ -185,18 +189,21 @@ const wireText = (result: { content?: ReadonlyArray<{ type: string; text?: strin
 describe('cpsc_get_recall', () => {
   let ctx: GetRecallContext;
   const mockGetByNumber = vi.fn();
-  const mockLookupMissingRecall = vi.fn();
+  const mockLookupListingRecall = vi.fn();
+  const mockGetNoRemedyOverrideForRecall = vi.fn();
   const mockLookupWarningByNumber = vi.fn();
 
   beforeEach(() => {
     ctx = createMockContext({ errors: cpscGetRecall.errors });
     vi.mocked(getCpscRecallService).mockReturnValue({ getByNumber: mockGetByNumber } as never);
     vi.mocked(getCpscListingService).mockReturnValue({
-      lookupMissingRecall: mockLookupMissingRecall,
+      lookupListingRecall: mockLookupListingRecall,
+      getNoRemedyOverrideForRecall: mockGetNoRemedyOverrideForRecall,
       lookupWarningByNumber: mockLookupWarningByNumber,
     } as never);
     mockGetByNumber.mockReset();
-    mockLookupMissingRecall.mockReset().mockResolvedValue(null);
+    mockLookupListingRecall.mockReset().mockResolvedValue({ kind: 'none' });
+    mockGetNoRemedyOverrideForRecall.mockReset().mockResolvedValue({ unavailable: false });
     mockLookupWarningByNumber.mockReset().mockResolvedValue({
       warning: null,
       crossLinksUnavailable: false,
@@ -891,8 +898,9 @@ describe('cpsc_get_recall', () => {
   });
 
   describe('missing-recall listing fallback (#49)', () => {
-    it('skips the listing service completely when the primary recall feed hits', async () => {
-      mockGetByNumber.mockResolvedValueOnce(found());
+    it('skips missing-recall and warning lookups when the primary recall feed hits, checking only withdrawn remedies', async () => {
+      const raw = makeRaw();
+      mockGetByNumber.mockResolvedValueOnce({ recall: raw });
       const result = await runToolContract(cpscGetRecall, { recall_number: '25043' });
 
       expect(result.isError).toBeFalsy();
@@ -900,8 +908,12 @@ describe('cpsc_get_recall', () => {
         notice_type: 'recall',
         recall_number: '25043',
       });
-      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupListingRecall).not.toHaveBeenCalled();
       expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+      expect(mockGetNoRemedyOverrideForRecall).toHaveBeenCalledExactlyOnceWith(
+        raw,
+        expect.any(Object),
+      );
     });
 
     it.each(['26282', '26-282'])(
@@ -909,12 +921,12 @@ describe('cpsc_get_recall', () => {
       async (recall_number) => {
         const listingRecall = makeListingRecall();
         mockGetByNumber.mockResolvedValueOnce(noneFound);
-        mockLookupMissingRecall.mockResolvedValueOnce(listingRecall);
+        mockLookupListingRecall.mockResolvedValueOnce({ kind: 'missing', recall: listingRecall });
 
         const result = await runToolContract(cpscGetRecall, { recall_number });
 
         expect(result.isError).toBeFalsy();
-        expect(mockLookupMissingRecall).toHaveBeenCalledExactlyOnceWith(
+        expect(mockLookupListingRecall).toHaveBeenCalledExactlyOnceWith(
           '26282',
           expect.any(Object),
         );
@@ -955,7 +967,7 @@ describe('cpsc_get_recall', () => {
         products: [],
       });
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockResolvedValueOnce(sparse);
+      mockLookupListingRecall.mockResolvedValueOnce({ kind: 'missing', recall: sparse });
 
       const result = await runToolContract(cpscGetRecall, { recall_number: '26282' });
 
@@ -981,13 +993,13 @@ describe('cpsc_get_recall', () => {
       expect(result.structuredContent).toMatchObject({
         error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } },
       });
-      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupListingRecall).not.toHaveBeenCalled();
       expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
     });
 
     it('returns retryable upstream_error instead of not_found when the supplemental listing fails', async () => {
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockRejectedValueOnce(new Error('CSV fetch timed out'));
+      mockLookupListingRecall.mockRejectedValueOnce(new Error('CSV fetch timed out'));
 
       const result = await runToolContract(cpscGetRecall, { recall_number: '26282' });
 
@@ -1004,7 +1016,7 @@ describe('cpsc_get_recall', () => {
 
     it('routes non-retryable listing failure to upstream_rejected', async () => {
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockRejectedValueOnce(
+      mockLookupListingRecall.mockRejectedValueOnce(
         new McpError(
           JsonRpcErrorCode.ServiceUnavailable,
           'CPSC listing CSV is missing required column "Recall Number".',
@@ -1026,7 +1038,7 @@ describe('cpsc_get_recall', () => {
     it('hints at notice_type "warning" on both surfaces when a recall lookup misses on a warning number', async () => {
       const warning = makeWarning();
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockResolvedValueOnce(null);
+      mockLookupListingRecall.mockResolvedValueOnce({ kind: 'none' });
       mockLookupWarningByNumber.mockResolvedValueOnce({
         warning,
         listingDate: '2026-12-20',
@@ -1059,7 +1071,7 @@ describe('cpsc_get_recall', () => {
 
     it('still returns not_found with disclosure when the best-effort warning hint check fails', async () => {
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockResolvedValueOnce(null);
+      mockLookupListingRecall.mockResolvedValueOnce({ kind: 'none' });
       mockLookupWarningByNumber.mockRejectedValueOnce(new Error('warning CSV down'));
 
       const result = await runToolContract(cpscGetRecall, { recall_number: '27155' });
@@ -1081,7 +1093,7 @@ describe('cpsc_get_recall', () => {
     it('rethrows caller cancellation during missing-recall fallback as cancelled', async () => {
       const controller = new AbortController();
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockImplementationOnce(async () => {
+      mockLookupListingRecall.mockImplementationOnce(async () => {
         const abortErr = new DOMException('Aborted', 'AbortError');
         controller.abort(abortErr);
         throw abortErr;
@@ -1114,7 +1126,7 @@ describe('cpsc_get_recall', () => {
 
       expect(result.isError).toBeFalsy();
       expect(mockGetByNumber).not.toHaveBeenCalled();
-      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupListingRecall).not.toHaveBeenCalled();
       expect(mockLookupWarningByNumber).toHaveBeenCalledExactlyOnceWith(
         '27155',
         expect.any(Object),
@@ -1276,7 +1288,7 @@ describe('cpsc_get_recall', () => {
         crossLinksUnavailable: false,
       });
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockResolvedValueOnce(listingRecall);
+      mockLookupListingRecall.mockResolvedValueOnce({ kind: 'missing', recall: listingRecall });
 
       const result = await runToolContract(cpscGetRecall, {
         recall_number: '26-282',
@@ -1284,7 +1296,7 @@ describe('cpsc_get_recall', () => {
       });
 
       expect(result.isError).toBe(true);
-      expect(mockLookupMissingRecall).toHaveBeenCalledExactlyOnceWith('26282', expect.any(Object));
+      expect(mockLookupListingRecall).toHaveBeenCalledExactlyOnceWith('26282', expect.any(Object));
       expect(result.structuredContent).toMatchObject({
         error: {
           code: JsonRpcErrorCode.NotFound,
@@ -1301,7 +1313,7 @@ describe('cpsc_get_recall', () => {
       expect(wireText(result)).toContain('notice_type "recall"');
     });
 
-    it('skips lookupMissingRecall when primary getByNumber returns otherNumbers, and handles listing error or abort on warning miss', async () => {
+    it('skips lookupListingRecall when primary getByNumber returns otherNumbers, and handles listing error or abort on warning miss', async () => {
       mockLookupWarningByNumber.mockResolvedValueOnce({
         warning: null,
         listingDate: '2026-12-20',
@@ -1316,7 +1328,7 @@ describe('cpsc_get_recall', () => {
         notice_type: 'warning',
       });
       expect(letteredMiss.isError).toBe(true);
-      expect(mockLookupMissingRecall).not.toHaveBeenCalled();
+      expect(mockLookupListingRecall).not.toHaveBeenCalled();
 
       mockLookupWarningByNumber.mockResolvedValueOnce({
         warning: null,
@@ -1324,7 +1336,7 @@ describe('cpsc_get_recall', () => {
         crossLinksUnavailable: false,
       });
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockRejectedValueOnce(new Error('listing unavailable'));
+      mockLookupListingRecall.mockRejectedValueOnce(new Error('listing unavailable'));
       const listingErr = await runToolContract(cpscGetRecall, {
         recall_number: '26282',
         notice_type: 'warning',
@@ -1346,7 +1358,7 @@ describe('cpsc_get_recall', () => {
         crossLinksUnavailable: false,
       });
       mockGetByNumber.mockResolvedValueOnce(noneFound);
-      mockLookupMissingRecall.mockImplementationOnce(async () => {
+      mockLookupListingRecall.mockImplementationOnce(async () => {
         const abortErr = new DOMException('Aborted', 'AbortError');
         controller.abort(abortErr);
         throw abortErr;
@@ -1464,6 +1476,588 @@ describe('cpsc_get_recall', () => {
       ]) {
         expect(text).toContain(sentinel);
       }
+    });
+  });
+
+  describe('warning listing lag hint on not_found (#56 fold-in)', () => {
+    it('appends warning listing lag disclosure when today is after listingDate on a warning miss', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+        mockLookupWarningByNumber.mockResolvedValueOnce({
+          warning: null,
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+        mockGetByNumber.mockResolvedValueOnce(noneFound);
+
+        const result = await runToolContract(cpscGetRecall, {
+          recall_number: '27999',
+          notice_type: 'warning',
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.NotFound,
+            data: {
+              reason: 'not_found',
+              recovery: {
+                hint: expect.stringContaining('2026-12-21'),
+              },
+            },
+          },
+        });
+        expect(wireText(result)).toContain('2026-12-21');
+        expect(wireText(result)).toContain('may not appear yet');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('appends warning listing lag disclosure even when the best-effort recall check fails', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+        mockLookupWarningByNumber.mockResolvedValueOnce({
+          warning: null,
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+        mockGetByNumber.mockRejectedValueOnce(new Error('primary API down'));
+
+        const result = await runToolContract(cpscGetRecall, {
+          recall_number: '27999',
+          notice_type: 'warning',
+        });
+
+        expect(result.isError).toBe(true);
+        const hint = (
+          result.structuredContent as { error: { data: { recovery: { hint: string } } } }
+        ).error.data.recovery.hint;
+        expect(hint).toContain('Formal recalls could not be checked');
+        expect(hint).toContain('2026-12-21');
+        expect(hint).toContain('may not appear yet');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('omits warning listing lag disclosure when today is on or before listingDate or listingDate is absent', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-21T12:00:00Z'));
+        mockLookupWarningByNumber.mockResolvedValueOnce({
+          warning: null,
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+        mockGetByNumber.mockResolvedValueOnce(noneFound);
+
+        const sameDay = await runToolContract(cpscGetRecall, {
+          recall_number: '27999',
+          notice_type: 'warning',
+        });
+        expect(wireText(sameDay)).not.toContain('may not appear yet');
+
+        mockLookupWarningByNumber.mockResolvedValueOnce({
+          warning: null,
+          crossLinksUnavailable: false,
+        });
+        mockGetByNumber.mockResolvedValueOnce(noneFound);
+
+        const noDate = await runToolContract(cpscGetRecall, {
+          recall_number: '27999',
+          notice_type: 'warning',
+        });
+        expect(wireText(noDate)).not.toContain('may not appear yet');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('listing-vs-API alternate recall numbers (#58)', () => {
+    it('resolves cold 1-to-1 alias directly from rawRecall without a second getByNumber or warning check', async () => {
+      const canonicalRaw = makeRaw({
+        RecallNumber: '25010',
+        RecallDate: '2024-10-10T00:00:00',
+        Title: 'NPW Group Recalls Halloween Projector Flashlights',
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupListingRecall.mockResolvedValueOnce({
+        kind: 'alias_single',
+        canonicalNumber: '25010',
+        title: canonicalRaw.Title,
+        rawRecall: canonicalRaw,
+      });
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '25-016' });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetByNumber).toHaveBeenCalledExactlyOnceWith('25016', expect.any(Object));
+      expect(mockLookupListingRecall).toHaveBeenCalledExactlyOnceWith('25016', expect.any(Object));
+      expect(mockGetNoRemedyOverrideForRecall).toHaveBeenCalledExactlyOnceWith(
+        canonicalRaw,
+        expect.any(Object),
+      );
+      expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+
+      const expectedNote = formatAlternateRecallNumberNote('25016', '25010');
+      expect(result.structuredContent).toMatchObject({
+        notice_type: 'recall',
+        recall_number: '25010',
+        title: canonicalRaw.Title,
+        data_quality_notes: [expectedNote],
+      });
+      expect(wireText(result)).toContain('[25010]');
+      expect(wireText(result)).toContain(expectedNote);
+    });
+
+    it('resolves warm/stale 1-to-1 alias via getByNumber(canonical) and falls back to not_found if canonical misses', async () => {
+      const canonicalRaw = makeRaw({
+        RecallNumber: '00061b',
+        RecallDate: '2000-02-03T00:00:00',
+        Title: "Ladies' Robes Recalled by HANRO USA",
+      });
+      mockGetByNumber
+        .mockResolvedValueOnce(noneFound)
+        .mockResolvedValueOnce({ recall: canonicalRaw });
+      mockLookupListingRecall.mockResolvedValueOnce({
+        kind: 'alias_single',
+        canonicalNumber: '00061b',
+        title: canonicalRaw.Title,
+      });
+
+      const resolved = await runToolContract(cpscGetRecall, { recall_number: '00-194' });
+      expect(resolved.isError).toBeFalsy();
+      expect(mockGetByNumber).toHaveBeenNthCalledWith(1, '00194', expect.any(Object));
+      expect(mockGetByNumber).toHaveBeenNthCalledWith(2, '00061b', expect.any(Object));
+      const expectedNote = formatAlternateRecallNumberNote('00194', '00061b');
+      expect(resolved.structuredContent).toMatchObject({
+        recall_number: '00061b',
+        data_quality_notes: [expectedNote],
+      });
+      expect(wireText(resolved)).toContain(expectedNote);
+
+      mockGetByNumber.mockResolvedValueOnce(noneFound).mockResolvedValueOnce(noneFound);
+      mockLookupListingRecall.mockResolvedValueOnce({
+        kind: 'alias_single',
+        canonicalNumber: '00061b',
+        title: canonicalRaw.Title,
+      });
+      const unexpectedMiss = await runToolContract(cpscGetRecall, { recall_number: '00-194' });
+      expect(unexpectedMiss.isError).toBe(true);
+      expect(unexpectedMiss.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: { hint: expect.stringContaining('00061b') },
+          },
+        },
+      });
+      expect(wireText(unexpectedMiss)).toContain('00061b');
+    });
+
+    it('throws not_found naming every canonical number for 1-to-many aliases and skips warning lookup', async () => {
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupListingRecall.mockResolvedValueOnce({
+        kind: 'alias_multiple',
+        canonicalNumbers: ['22045', '22046', '22047'],
+      });
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '22-048' });
+
+      expect(result.isError).toBe(true);
+      expect(mockLookupWarningByNumber).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: { hint: expect.stringContaining('22045, 22046, 22047') },
+          },
+        },
+      });
+      expect(wireText(result)).toContain('22045, 22046, 22047');
+    });
+
+    it('hints at canonical recall number(s) on warning-mode misses for joint and aliased numbers', async () => {
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+
+      const jointHint = await runToolContract(cpscGetRecall, {
+        recall_number: '22-048',
+        notice_type: 'warning',
+      });
+      expect(jointHint.isError).toBe(true);
+      expect(mockLookupListingRecall).not.toHaveBeenCalled();
+      expect(jointHint.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: {
+              hint: expect.stringContaining('22045, 22046, 22047'),
+            },
+          },
+        },
+      });
+      expect(wireText(jointHint)).toContain('notice_type "recall"');
+
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupListingRecall.mockResolvedValueOnce({
+        kind: 'alias_single',
+        canonicalNumber: '25010',
+        title: 'NPW Group Recalls Halloween Projector Flashlights',
+      });
+
+      const aliasHint = await runToolContract(cpscGetRecall, {
+        recall_number: '25-016',
+        notice_type: 'warning',
+      });
+      expect(aliasHint.isError).toBe(true);
+      expect(aliasHint.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'not_found',
+            recovery: {
+              hint: expect.stringContaining('"25010"'),
+            },
+          },
+        },
+      });
+      expect(wireText(aliasHint)).toContain('NPW Group Recalls Halloween Projector Flashlights');
+      expect(wireText(aliasHint)).toContain('notice_type "recall"');
+
+      mockLookupWarningByNumber.mockResolvedValueOnce({
+        warning: null,
+        listingDate: '2026-12-21',
+        crossLinksUnavailable: false,
+      });
+      mockGetByNumber.mockResolvedValueOnce(noneFound);
+      mockLookupListingRecall.mockResolvedValueOnce({
+        kind: 'alias_multiple',
+        canonicalNumbers: ['25101', '25102'],
+      });
+
+      const dynamicMultiHint = await runToolContract(cpscGetRecall, {
+        recall_number: '25-199',
+        notice_type: 'warning',
+      });
+      expect(dynamicMultiHint.isError).toBe(true);
+      expect(wireText(dynamicMultiHint)).toContain('25101, 25102');
+      expect(wireText(dynamicMultiHint)).toContain('notice_type "recall"');
+    });
+
+    it('still enforces strict recall_number validation when CPSC_NORMALIZE_RECALL_NUMBERS=false', async () => {
+      const strict = createCpscGetRecall(false);
+      const rejected = await runToolContract(strict, { recall_number: '25-016' });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+      expect(mockGetByNumber).not.toHaveBeenCalled();
+      expect(mockLookupListingRecall).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('withdrawn remedies No Remedy Available (#60)', () => {
+    const makeOverride = (overrides: Partial<NoRemedyOverride>): NoRemedyOverride => ({
+      recallNumber: '24069',
+      normalizedTitle: normalizeNoticeTitleForDedup(
+        'BlendJet Recalls 4.8 Million BlendJet 2 Portable Blenders Due to Fire and Laceration Hazards',
+      ),
+      remedyOptions: ['Dispose', 'No Remedy Available'],
+      remedyText:
+        'The firm is no longer in business and the recall remedy is no longer available. Discard this product.',
+      listingDate: '2026-12-21',
+      ...overrides,
+    });
+
+    it('applies listing No Remedy Available override while preserving primary instructions, contact, and last_updated', async () => {
+      const raw24069 = makeRaw({
+        RecallNumber: '24069',
+        RecallDate: '2023-12-28T00:00:00',
+        LastPublishDate: '2023-12-28T00:00:00',
+        Title:
+          'BlendJet Recalls 4.8 Million BlendJet 2 Portable Blenders Due to Fire and Laceration Hazards',
+        ConsumerContact: 'BlendJet at 844-588-1555',
+        Remedies: [{ Name: 'Contact BlendJet for a free replacement base unit.' }],
+        RemedyOptions: [{ Option: 'Replace' }],
+      });
+      mockGetByNumber.mockResolvedValueOnce({ recall: raw24069 });
+      mockGetNoRemedyOverrideForRecall.mockResolvedValueOnce({
+        unavailable: false,
+        override: makeOverride({}),
+      });
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '24069' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        recall_number: '24069',
+        last_updated: '2023-12-28',
+        consumer_contact: 'BlendJet at 844-588-1555',
+        remedy_options: ['Dispose', 'No Remedy Available'],
+        remedy_instructions: 'Contact BlendJet for a free replacement base unit.',
+        data_quality_notes: [expect.stringContaining('updated 2026-12-21')],
+      });
+      const note = (result.structuredContent as { data_quality_notes: string[] })
+        .data_quality_notes[0]!;
+      expect(note).toContain('Listing remedy text:');
+      expect(note).toContain('no longer in business');
+
+      const text = wireText(result);
+      expect(text).toContain('**✅ Remedy:** Dispose, No Remedy Available');
+      expect(text).toContain('Contact BlendJet for a free replacement base unit.');
+      expect(text).toContain('no longer in business');
+    });
+
+    it('escapes Markdown specials in data_quality_notes on content[] while keeping structuredContent plain', async () => {
+      const raw = makeRaw({
+        RecallNumber: '25157',
+        Title: 'Triangle Tube Recalls Prestige and Aerco Esteem Condensing Gas Boilers',
+        Remedies: [{ Name: 'Contact Triangle Tube for a free boiler inspection.' }],
+        RemedyOptions: [{ Option: 'Repair' }],
+      });
+      mockGetByNumber.mockResolvedValueOnce({ recall: raw });
+      mockGetNoRemedyOverrideForRecall.mockResolvedValueOnce({
+        unavailable: false,
+        override: makeOverride({
+          recallNumber: '25157',
+          normalizedTitle: normalizeNoticeTitleForDedup(raw.Title),
+          remedyOptions: ['No Remedy Available'],
+          remedyText: 'Firm *closed* [see notice] with `model_1` at www.example.com/a*b*.',
+        }),
+      });
+
+      const result = await runToolContract(cpscGetRecall, { recall_number: '25157' });
+      const sc = result.structuredContent as {
+        remedy_options: string[];
+        data_quality_notes: string[];
+      };
+      expect(sc.remedy_options).toEqual(['No Remedy Available']);
+      expect(sc.data_quality_notes[0]).toContain(
+        'Firm *closed* [see notice] with `model_1` at www.example.com/a*b*.',
+      );
+      const text = wireText(result);
+      expect(text).toContain('Firm \\*closed\\* \\[see notice\\] with \\`model_1\\`');
+      expect(text).toContain('[www.example.com/a\\*b](<http://www.example.com/a*b>)\\*');
+    });
+
+    it('omits blank listing remedy text (15091) and preserves primary unavailable text (16073)', async () => {
+      const raw15091 = makeRaw({
+        RecallNumber: '15091',
+        Title: 'Rapala Recalls Ice Augers',
+        Remedies: [{ Name: 'Contact Rapala for a full refund or $700 credit.' }],
+        RemedyOptions: [{ Option: 'Refund' }],
+      });
+      mockGetByNumber.mockResolvedValueOnce({ recall: raw15091 });
+      mockGetNoRemedyOverrideForRecall.mockResolvedValueOnce({
+        unavailable: false,
+        override: makeOverride({
+          recallNumber: '15091',
+          normalizedTitle: normalizeNoticeTitleForDedup(raw15091.Title),
+          remedyOptions: ['No Remedy Available'],
+          remedyText: '',
+        }),
+      });
+
+      const res15091 = await runToolContract(cpscGetRecall, { recall_number: '15091' });
+      const notes15091 = (res15091.structuredContent as { data_quality_notes: string[] })
+        .data_quality_notes;
+      expect(notes15091).toHaveLength(1);
+      expect(notes15091[0]).not.toContain('Listing remedy text:');
+      expect(res15091.structuredContent).toMatchObject({
+        remedy_options: ['No Remedy Available'],
+        remedy_instructions: 'Contact Rapala for a full refund or $700 credit.',
+      });
+
+      const raw16073 = makeRaw({
+        RecallNumber: '16073',
+        Title: "Altar'd State Recalls Women's Kimonos",
+        Remedies: [
+          {
+            Name: 'The remedy is not available. Destroy and discard this product. The firm does not have the financial resources to fund the recall.',
+          },
+        ],
+        RemedyOptions: [{ Option: 'Dispose' }],
+      });
+      mockGetByNumber.mockResolvedValueOnce({ recall: raw16073 });
+      mockGetNoRemedyOverrideForRecall.mockResolvedValueOnce({
+        unavailable: false,
+        override: makeOverride({
+          recallNumber: '16073',
+          normalizedTitle: normalizeNoticeTitleForDedup(raw16073.Title),
+          remedyOptions: ['Dispose', 'No Remedy Available'],
+          remedyText:
+            "Contact Altar'd State for instructions on returning the product for a full refund.",
+        }),
+      });
+
+      const res16073 = await runToolContract(cpscGetRecall, { recall_number: '16073' });
+      expect(res16073.structuredContent).toMatchObject({
+        remedy_options: ['Dispose', 'No Remedy Available'],
+        remedy_instructions:
+          'The remedy is not available. Destroy and discard this product. The firm does not have the financial resources to fund the recall.',
+        data_quality_notes: [expect.stringContaining('Listing remedy text:')],
+      });
+    });
+
+    it('discloses listing unavailability in data_quality_notes without failing primary lookup and rethrows caller abort', async () => {
+      mockGetByNumber.mockResolvedValueOnce(found());
+      mockGetNoRemedyOverrideForRecall.mockResolvedValueOnce({
+        unavailable: true,
+        unavailableDetail: 'CSV timeout',
+      });
+
+      const degraded = await runToolContract(cpscGetRecall, { recall_number: '25043' });
+      expect(degraded.isError).toBeFalsy();
+      expect(degraded.structuredContent).toMatchObject({
+        recall_number: '25043',
+        remedy_options: ['Refund'],
+        data_quality_notes: [NO_REMEDY_LISTING_UNAVAILABLE_NOTE],
+      });
+      expect(wireText(degraded)).toContain(NO_REMEDY_LISTING_UNAVAILABLE_NOTE);
+
+      const controller = new AbortController();
+      mockGetByNumber.mockResolvedValueOnce(found());
+      mockGetNoRemedyOverrideForRecall.mockImplementationOnce(async () => {
+        const abortErr = new DOMException('Aborted', 'AbortError');
+        controller.abort(abortErr);
+        throw abortErr;
+      });
+      const aborted = await runToolContract(
+        cpscGetRecall,
+        { recall_number: '25043' },
+        { context: { signal: controller.signal } },
+      );
+      expect(aborted.isError).toBe(true);
+      expect(aborted.structuredContent).toMatchObject({ error: { code: -32011 } });
+    });
+  });
+
+  describe('image caption blockquote deduplication (#73)', () => {
+    it('emits 1 blockquote and 54 inline images for 54 consecutive identical captions (07273)', () => {
+      const images = Array.from({ length: 54 }, (_, i) => ({
+        url: `https://www.cpsc.gov/s3fs-public/polly-${i + 1}.jpg`,
+        caption: 'Recalled Toy',
+      }));
+      const text = formatText(makeFormatResult({ images }));
+      const section = text.slice(
+        text.indexOf('## Images (54)'),
+        text.indexOf('[View official CPSC recall page]'),
+      );
+
+      expect(section.match(/Recalled Toy/g)).toHaveLength(55);
+      expect(section.match(/^> Recalled Toy$/gm)).toHaveLength(1);
+      expect(section).toContain(
+        '- ![Recalled Toy](<https://www.cpsc.gov/s3fs-public/polly-2.jpg>)\n- ![Recalled Toy](<https://www.cpsc.gov/s3fs-public/polly-3.jpg>)',
+      );
+      expect(section.endsWith('\n\n')).toBe(true);
+    });
+
+    it('keeps all distinct caption blockquotes (24069) and re-emits on A->B->A (27082) and A->blank->A', () => {
+      const distinct = formatText(
+        makeFormatResult({
+          images: [
+            { url: 'https://example.com/1.jpg', caption: 'Front view' },
+            { url: 'https://example.com/2.jpg', caption: 'Serial 5201-5542' },
+            { url: 'https://example.com/3.jpg', caption: 'Rubber seal removal' },
+          ],
+        }),
+      );
+      expect(distinct.match(/^> Front view$/gm)).toHaveLength(1);
+      expect(distinct.match(/^> Serial 5201-5542$/gm)).toHaveLength(1);
+      expect(distinct.match(/^> Rubber seal removal$/gm)).toHaveLength(1);
+
+      const aba = formatText(
+        makeFormatResult({
+          images: [
+            { url: 'https://example.com/1.jpg', caption: 'Sharper Image Fire Pits' },
+            { url: 'https://example.com/2.jpg', caption: 'Lot Code Sticker Location' },
+            { url: 'https://example.com/3.jpg', caption: 'Sharper Image Infinity Fire Pits' },
+            { url: 'https://example.com/4.jpg', caption: 'Lot Code Sticker Location' },
+          ],
+        }),
+      );
+      expect(aba.match(/^> Lot Code Sticker Location$/gm)).toHaveLength(2);
+
+      const aBlankA = formatText(
+        makeFormatResult({
+          images: [
+            { url: 'https://example.com/1.jpg', caption: 'Recall label' },
+            { url: 'https://example.com/2.jpg', caption: '' },
+            { url: 'https://example.com/3.jpg', caption: 'Recall label' },
+            { url: 'https://example.com/4.jpg', caption: '   ' },
+            { url: 'https://example.com/5.jpg', caption: 'Recall label' },
+          ],
+        }),
+      );
+      const aBlankASection = aBlankA.slice(
+        aBlankA.indexOf('## Images (5)'),
+        aBlankA.indexOf('[View official CPSC recall page]'),
+      );
+      expect(aBlankASection.match(/^> Recall label$/gm)).toHaveLength(3);
+      expect(aBlankASection).not.toMatch(/^> *$/m);
+    });
+
+    it('treats leading/trailing whitespace differences as identical, quotes multiline once, and omits empty quotes on blank/non-URL captions', () => {
+      const whitespace = formatText(
+        makeFormatResult({
+          images: [
+            { url: 'https://example.com/1.jpg', caption: 'Recalled Toy ' },
+            { url: 'https://example.com/2.jpg', caption: ' Recalled Toy' },
+            { url: 'https://example.com/3.jpg', caption: 'Recalled Toy' },
+          ],
+        }),
+      );
+      expect(whitespace.match(/^> Recalled Toy/gm)).toHaveLength(1);
+
+      const multiline = formatText(
+        makeFormatResult({
+          images: [
+            { url: 'https://example.com/1.jpg', caption: 'Line 1\nLine 2' },
+            { url: 'https://example.com/2.jpg', caption: 'Line 1\nLine 2' },
+          ],
+        }),
+      );
+      const multilineSection = multiline.slice(
+        multiline.indexOf('## Images (2)'),
+        multiline.indexOf('[View official CPSC recall page]'),
+      );
+      expect(multilineSection.match(/^> Line 1\n> Line 2$/gm)).toHaveLength(1);
+      expect(multilineSection.endsWith('\n\n')).toBe(true);
+
+      const blankNonUrl = formatText(
+        makeFormatResult({
+          images: [
+            { url: 'The recalled mattresses violate the *mandatory* standard.', caption: '' },
+            { url: 'https://example.com/blank.jpg', caption: '   ' },
+          ],
+        }),
+      );
+      const section = blankNonUrl.slice(
+        blankNonUrl.indexOf('## Images (2)'),
+        blankNonUrl.indexOf('[View official CPSC recall page]'),
+      );
+      expect(section).not.toMatch(/^>/m);
+      expect(section).toContain(
+        '- The recalled mattresses violate the \\*mandatory\\* standard.\n',
+      );
+      expect(section.endsWith('\n\n')).toBe(true);
     });
   });
 });

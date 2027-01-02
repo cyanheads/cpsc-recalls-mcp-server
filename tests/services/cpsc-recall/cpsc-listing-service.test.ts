@@ -11,13 +11,18 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyNoRemedyOverride,
   COLD_DIFF_WAIT_MS,
   COLD_WARNINGS_WAIT_MS,
   CpscListingService,
-  EXCLUDED_JOINT_ANNOUNCEMENTS,
   FRESHNESS_TTL_MS,
   filterNonDuplicateMissingRecalls,
+  formatAlternateRecallNumberNote,
+  getJointAnnouncementRecalls,
+  JOINT_ANNOUNCEMENT_RECALLS,
+  NO_REMEDY_LISTING_UNAVAILABLE_NOTE,
   normalizeNoticeTitleForDedup,
+  normalizeRecallNumber,
   parseCsvDate,
   RECALLS_LISTING_URL,
   WARNINGS_LISTING_URL,
@@ -166,14 +171,48 @@ describe('cpsc-listing-service pure helpers', () => {
       );
     });
 
-    it('runs in linear time on adversarial punctuation runs', () => {
-      const { ms80k, ratio } = timeAcrossSizes(
-        (length) => `${'---"’'.repeat(Math.floor(length / 5))}a`,
-        (title) => normalizeNoticeTitleForDedup(title),
+    it('folds Windows-1252 entities and parenthesized trademark/registered marks without stripping (c) subsections', () => {
+      expect(
+        normalizeNoticeTitleForDedup(
+          'Blitz USA Recalls Enviro-Flo(tm) Plus Fuel Containers Due to Fire Hazard',
+        ),
+      ).toBe(
+        normalizeNoticeTitleForDedup(
+          'Blitz USA Recalls Enviro-Flo&#153; Plus Fuel Containers Due to Fire Hazard',
+        ),
       );
-      expect(ratio).toBeLessThan(64);
-      expect(ms80k).toBeLessThan(50);
+      expect(
+        normalizeNoticeTitleForDedup(
+          'CPSC, Kadant Composites Inc. Announce Recall of Certain GeoDeck™ Decking and Railing Materials',
+        ),
+      ).toBe(
+        normalizeNoticeTitleForDedup(
+          'CPSC, Kadant Composites Inc. Announce Recall of Certain GeoDeck&#153; Decking and Railing Materials',
+        ),
+      );
+      expect(normalizeNoticeTitleForDedup('Gerry® TrailTech™ Carriers')).toBe(
+        normalizeNoticeTitleForDedup('Gerry(R) TrailTech&#x99; Carriers'),
+      );
+      expect(normalizeNoticeTitleForDedup('Kid&#146;s Bed&#150;Rail')).toBe(
+        normalizeNoticeTitleForDedup("Kid's Bed–Rail"),
+      );
+      // Parenthesized "(c)" (e.g., statutory subsection) must remain distinct.
+      expect(normalizeNoticeTitleForDedup('Rule 1110(c) Notice')).toContain('1110 c notice');
     });
+
+    it('runs in linear time on adversarial punctuation and line-break shapes', () => {
+      for (const make of [
+        (length: number) => `${'---"’'.repeat(Math.floor(length / 5))}a`,
+        (length: number) => `${'...'.repeat(Math.floor(length / 3))}\ny`,
+        (length: number) => '  \r\n'.repeat(Math.floor(length / 4)),
+      ]) {
+        const { ms80k, ratio } = timeAcrossSizes(make, (title) =>
+          normalizeNoticeTitleForDedup(title),
+        );
+        expect(ratio).toBeLessThan(64);
+        expect(ms80k).toBeLessThan(50);
+      }
+    }, 0);
   });
 
   describe('filterNonDuplicateMissingRecalls', () => {
@@ -246,6 +285,195 @@ describe('cpsc-listing-service pure helpers', () => {
 
       const filtered = filterNonDuplicateMissingRecalls(api, missing);
       expect(filtered.map((r) => r.recallNumber)).toEqual(['25017', '25466']);
+    });
+  });
+  describe('joint announcement and alternate-number helpers', () => {
+    it('maps static joint announcements synchronously without normalization boilerplate', () => {
+      expect(JOINT_ANNOUNCEMENT_RECALLS.get('22048')).toEqual(['22045', '22046', '22047']);
+      expect(getJointAnnouncementRecalls('22-048')).toEqual(['22045', '22046', '22047']);
+      expect(getJointAnnouncementRecalls(' 22048 ')).toEqual(['22045', '22046', '22047']);
+      expect(getJointAnnouncementRecalls('25016')).toBeUndefined();
+      expect(getJointAnnouncementRecalls('invalid')).toBeUndefined();
+    });
+
+    it('normalizes recall numbers and formats domain-framed alternate-number provenance notes', () => {
+      expect(normalizeRecallNumber(' 25-016 ')).toBe('25016');
+      expect(normalizeRecallNumber('00-061B')).toBe('00061b');
+      expect(normalizeRecallNumber('16- 255')).toBeUndefined();
+      expect(formatAlternateRecallNumberNote('25016', '25010')).toBe(
+        'Requested number "25016" appears in CPSC\'s recall listing under this recall\'s title and date; the primary CPSC recall feed carries it as "25010".',
+      );
+      expect(NO_REMEDY_LISTING_UNAVAILABLE_NOTE).toContain("CPSC's recall listing");
+      expect(NO_REMEDY_LISTING_UNAVAILABLE_NOTE).not.toMatch(/\b(?:API|upstream|array)\b/i);
+    });
+  });
+
+  describe('applyNoRemedyOverride', () => {
+    const blendJetRaw = makeRawRecall({
+      RecallNumber: '24069',
+      RecallDate: '2023-12-28T00:00:00',
+      LastPublishDate: '2023-12-28T00:00:00',
+      Title:
+        'BlendJet Recalls 4.8 Million BlendJet 2 Portable Blenders Due to Fire and Laceration Hazards',
+      ConsumerContact: 'BlendJet toll-free at 844-334-0562.',
+      URL: 'https://www.cpsc.gov/Recalls/2024/BlendJet',
+      RemedyOptions: [{ Option: 'Replace' }],
+      Remedies: [{ Name: 'Contact BlendJet for a free replacement base.' }],
+    });
+
+    const blendJetOverride = {
+      recallNumber: '24069',
+      normalizedTitle: normalizeNoticeTitleForDedup(blendJetRaw.Title),
+      remedyOptions: ['Dispose', 'No Remedy Available'] as const,
+      remedyText:
+        'The firm is no longer in business and the recall remedy is no longer available. Discard this product. Do not donate or resell.',
+      listingDate: '2026-12-21',
+    };
+
+    it('replaces RemedyOptions on a shallow clone, preserves primary text/contact/dates, and emits a plain-text note with differing listing text', () => {
+      const result = applyNoRemedyOverride(blendJetRaw, blendJetOverride);
+
+      expect(result.applied).toBe(true);
+      expect(result.recall).not.toBe(blendJetRaw);
+      expect(blendJetRaw.RemedyOptions).toEqual([{ Option: 'Replace' }]);
+      expect(result.recall.RemedyOptions).toEqual([
+        { Option: 'Dispose' },
+        { Option: 'No Remedy Available' },
+      ]);
+      expect(result.recall.Remedies).toBe(blendJetRaw.Remedies);
+      expect(result.recall.ConsumerContact).toBe('BlendJet toll-free at 844-334-0562.');
+      expect(result.recall.LastPublishDate).toBe('2023-12-28T00:00:00');
+      expect(result.recall.URL).toBe('https://www.cpsc.gov/Recalls/2024/BlendJet');
+      expect(result.note).toBe(
+        "CPSC's recall listing (updated 2026-12-21) marks this recall's remedy as no longer available; remedy_options reflect the listing while primary remedy instructions are preserved. Listing remedy text: The firm is no longer in business and the recall remedy is no longer available. Discard this product. Do not donate or resell.",
+      );
+      expect(result.note).not.toMatch(/\b(?:API|upstream|array)\b/i);
+
+      // Also accepts a ReadonlyMap keyed by canonical lowercase recall number.
+      const fromMap = applyNoRemedyOverride(blendJetRaw, new Map([['24069', blendJetOverride]]));
+      expect(fromMap.applied).toBe(true);
+      expect(fromMap.recall.RemedyOptions).toEqual(result.recall.RemedyOptions);
+      expect(fromMap.note).toBe(result.note);
+    });
+
+    it('preserves primary unavailable text on 16073, omits blank listing text on 15091, omits whitespace/punctuation-equivalent listing text, and leaves Markdown chars plain', () => {
+      const altardRaw = makeRawRecall({
+        RecallNumber: '16073',
+        RecallDate: '2016-01-14T00:00:00',
+        Title: "Altar'd State Recalls Monogrammed Coffee Mugs Due to Fire Hazard",
+        RemedyOptions: [{ Option: 'Dispose' }],
+        Remedies: [
+          {
+            Name: 'The remedy is not available. Destroy and discard this product. The firm does not have the financial resources to fund the recall.',
+          },
+        ],
+      });
+      const altardResult = applyNoRemedyOverride(altardRaw, {
+        recallNumber: '16073',
+        normalizedTitle: normalizeNoticeTitleForDedup(altardRaw.Title),
+        remedyOptions: ['Dispose', 'No Remedy Available'],
+        remedyText:
+          "Consumers should immediately stop using the recalled coffee mugs and contact Altar'd State for instructions on returning the product for a full refund.",
+        listingDate: '2026-12-21',
+      });
+      expect(altardResult.applied).toBe(true);
+      expect(altardResult.recall.Remedies[0]?.Name).toContain('The remedy is not available.');
+      expect(altardResult.recall.RemedyOptions).toEqual([
+        { Option: 'Dispose' },
+        { Option: 'No Remedy Available' },
+      ]);
+      expect(altardResult.note).toContain('Listing remedy text: Consumers should immediately stop');
+
+      const rapalaRaw = makeRawRecall({
+        RecallNumber: '15091',
+        RecallDate: '2015-03-06T00:00:00',
+        Title: 'Rapala Recalls StrikeMaster Ice Augers Due To Injury Hazard',
+        RemedyOptions: [{ Option: 'Refund' }],
+        Remedies: [{ Name: 'Return to Rapala for a full refund or $700 credit.' }],
+      });
+      const rapalaResult = applyNoRemedyOverride(rapalaRaw, {
+        recallNumber: '15091',
+        normalizedTitle: normalizeNoticeTitleForDedup(rapalaRaw.Title),
+        remedyOptions: ['No Remedy Available'],
+        remedyText: '',
+      });
+      expect(rapalaResult.applied).toBe(true);
+      expect(rapalaResult.recall.RemedyOptions).toEqual([{ Option: 'No Remedy Available' }]);
+      expect(rapalaResult.note).toBe(
+        "CPSC's recall listing marks this recall's remedy as no longer available; remedy_options reflect the listing while primary remedy instructions are preserved.",
+      );
+
+      // Punctuation / non-breaking-space equivalent text should not duplicate in the note.
+      const sameTextRaw = makeRawRecall({
+        RecallNumber: '15733',
+        RecallDate: '2015-07-01T00:00:00',
+        Title: 'Sample Same Text Recall',
+        RemedyOptions: [],
+        Remedies: [{ Name: 'This recall remedy is no longer available. Destroy this product' }],
+      });
+      const sameTextResult = applyNoRemedyOverride(sameTextRaw, {
+        recallNumber: '15733',
+        normalizedTitle: normalizeNoticeTitleForDedup(sameTextRaw.Title),
+        remedyOptions: ['No Remedy Available'],
+        remedyText: 'This recall remedy is no longer available.\u00a0Destroy this product.',
+        listingDate: '2026-12-21',
+      });
+      expect(sameTextResult.applied).toBe(true);
+      expect(sameTextResult.note).not.toContain('Listing remedy text:');
+
+      // Special Markdown characters remain plain text (not escaped inside the service).
+      const mdResult = applyNoRemedyOverride(blendJetRaw, {
+        ...blendJetOverride,
+        remedyText: 'See [notice](https://example.com) *immediately* & discard.',
+      });
+      expect(mdResult.note).toContain('See [notice](https://example.com) *immediately* & discard.');
+    });
+
+    it('is a no-op when primary already has No Remedy Available, or when number/title/options do not match', () => {
+      const alreadyNra = makeRawRecall({
+        RecallNumber: '24006',
+        RecallDate: '2023-10-12T00:00:00',
+        Title: 'Already Withdrawn Recall',
+        RemedyOptions: [{ Option: 'No Remedy Available' }],
+      });
+      expect(
+        applyNoRemedyOverride(alreadyNra, {
+          recallNumber: '24006',
+          normalizedTitle: normalizeNoticeTitleForDedup(alreadyNra.Title),
+          remedyOptions: ['Dispose', 'No Remedy Available'],
+          remedyText: 'Different text',
+        }),
+      ).toEqual({ applied: false, recall: alreadyNra });
+
+      // Title mismatch (e.g., pre-2000 title phrasing variant) -> no-op.
+      expect(
+        applyNoRemedyOverride(blendJetRaw, {
+          ...blendJetOverride,
+          normalizedTitle: normalizeNoticeTitleForDedup('Completely Different Title'),
+        }),
+      ).toEqual({ applied: false, recall: blendJetRaw });
+
+      // Recall number mismatch -> no-op.
+      expect(
+        applyNoRemedyOverride(blendJetRaw, {
+          ...blendJetOverride,
+          recallNumber: '25157',
+        }),
+      ).toEqual({ applied: false, recall: blendJetRaw });
+
+      // Missing override -> no-op.
+      expect(applyNoRemedyOverride(blendJetRaw, undefined)).toEqual({
+        applied: false,
+        recall: blendJetRaw,
+      });
+
+      // Override lacking No Remedy Available -> no-op.
+      expect(
+        applyNoRemedyOverride(blendJetRaw, {
+          ...blendJetOverride,
+          remedyOptions: ['Dispose'],
+        }),
+      ).toEqual({ applied: false, recall: blendJetRaw });
     });
   });
 });
@@ -768,8 +996,17 @@ describe('CpscListingService', () => {
   });
 
   describe('lookupMissingRecall (cold targeted ±30d vs warm/stale)', () => {
-    it('rejects excluded joint announcements and invalid numbers with 0 upstream requests', async () => {
-      expect(EXCLUDED_JOINT_ANNOUNCEMENTS.has('22048')).toBe(true);
+    it('returns static joint-announcement aliases synchronously and rejects invalid numbers with 0 upstream requests', async () => {
+      expect(JOINT_ANNOUNCEMENT_RECALLS.get('22048')).toEqual(['22045', '22046', '22047']);
+      expect(await service.lookupListingRecall('22-048', ctx)).toEqual({
+        kind: 'alias_multiple',
+        canonicalNumbers: ['22045', '22046', '22047'],
+      });
+      expect(await service.lookupListingRecall('22048', ctx)).toEqual({
+        kind: 'alias_multiple',
+        canonicalNumbers: ['22045', '22046', '22047'],
+      });
+      expect(await service.lookupListingRecall('not-a-number', ctx)).toEqual({ kind: 'none' });
       expect(await service.lookupMissingRecall('22-048', ctx)).toBeNull();
       expect(await service.lookupMissingRecall('22048', ctx)).toBeNull();
       expect(await service.lookupMissingRecall('not-a-number', ctx)).toBeNull();
@@ -884,6 +1121,503 @@ describe('CpscListingService', () => {
       await vi.advanceTimersByTimeAsync(FRESHNESS_TTL_MS);
       mockFetch.mockResolvedValueOnce(new Response('not found', { status: 404 }));
       await expect(service.lookupMissingRecall('99999', ctx)).rejects.toBeInstanceOf(McpError);
+    });
+
+    it('resolves cold 1-to-1 aliases reusing the ±30d RawRecall, handles >1 dynamic aliases, and keeps 25-466 unaliased', async () => {
+      const api25010 = makeRawRecall({
+        RecallNumber: '25010',
+        RecallDate: '2024-10-10T00:00:00',
+        Title:
+          'NPW Group Recalls Halloween Projector Flashlights Due to Fire and Burn Hazards; Sold Exclusively at Target',
+      });
+      const api00061b = makeRawRecall({
+        RecallNumber: '00061b',
+        RecallDate: '2000-02-03T00:00:00',
+        Title: "Ladies' Robes Recalled by HANRO USA",
+      });
+      const api25011 = makeRawRecall({
+        RecallNumber: '25011',
+        RecallDate: '2024-10-17T00:00:00',
+        Title:
+          'Anker Power Banks Recalled Due to Fire and Burn Hazards; Manufactured by Anker Innovations',
+      });
+
+      mockFetch.mockImplementation(() =>
+        Promise.resolve(csvResponse(recallsFixtureCsv, RECALLS_LAST_MODIFIED)),
+      );
+      mockSearch
+        .mockResolvedValueOnce([api25010])
+        .mockResolvedValueOnce([api00061b])
+        .mockResolvedValueOnce([api25011]);
+
+      // Cold 1-to-1 alias 25-016 -> 25010 reuses RawRecall with 1 CSV + 1 targeted API query.
+      const res25016 = await service.lookupListingRecall('25-016', ctx);
+      expect(res25016).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '25010',
+        title: api25010.Title,
+        rawRecall: api25010,
+      });
+
+      // Cold 1-to-1 alias 00-194 -> 00061b (+1 day).
+      const res00194 = await service.lookupListingRecall('00-194', ctx);
+      expect(res00194).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '00061b',
+        title: api00061b.Title,
+        rawRecall: api00061b,
+      });
+
+      // 25-466 (2025-09-18) vs 25011 (2024-10-17, 336 days apart) MUST stay a missing recall, never aliased.
+      const res25466 = await service.lookupListingRecall('25-466', ctx);
+      expect(res25466.kind).toBe('missing');
+      if (res25466.kind === 'missing') {
+        expect(res25466.recall.recallNumber).toBe('25466');
+      }
+
+      // Dynamic 1-to-many alias (>1 distinct API recalls matching normalized title within ±30d) -> alias_multiple sorted.
+      mockSearch.mockResolvedValueOnce([
+        makeRawRecall({
+          RecallNumber: '25012',
+          RecallDate: '2024-10-12T00:00:00',
+          Title: api25010.Title,
+        }),
+        api25010,
+      ]);
+      const multi = await service.lookupListingRecall('25-016', ctx);
+      expect(multi).toEqual({
+        kind: 'alias_multiple',
+        canonicalNumbers: ['25010', '25012'],
+      });
+
+      // Lettered-family base (00-061) and exact API number (26-792) return kind: 'none', never aliased.
+      mockSearch
+        .mockResolvedValueOnce([
+          makeRawRecall({
+            RecallNumber: '00061a',
+            RecallDate: '2000-02-03T00:00:00',
+            Title: 'Toy Chests Recalled by Thornwood Furniture',
+          }),
+        ])
+        .mockResolvedValueOnce([
+          makeRawRecall({
+            RecallNumber: '26792',
+            RecallDate: '2026-09-24T00:00:00',
+            Title:
+              'NEWDERY Power Banks Recalled Due to Fire and Burn Hazards; Risk of Serious Injury; Sold on Amazon',
+          }),
+        ]);
+      expect(await service.lookupListingRecall('00-061', ctx)).toEqual({ kind: 'none' });
+      expect(await service.lookupListingRecall('26-792', ctx)).toEqual({ kind: 'none' });
+
+      // Exact ±30-day boundaries alias (including 00-193 -> 00013a), while +31d stays missing.
+      const boundaryCsv = [
+        '"Recall Number","Product Safety Warning Number","Date","Recall Heading","Name of product","Description","Hazard Description","Consumer Action","Remedy Type","Units","Incidents","Remedy","Sold At","Importers","Manufacturers","Distributors","Manufactured In","Custom Label","Custom Field"',
+        '"00-193","","November 3, 1999","CPSC, Fairlong International Recall Extension Cords","Extension Cords","Desc","Shock","","Refund","100","None","Return for refund.","","","","","","",""',
+        '"25-901","","October 10, 2024","Boundary Recall Title","Widget","Desc","Fire","","Refund","100","None","Return for refund.","","","","","","",""',
+      ].join('\n');
+      const boundaryService = new CpscListingService({ recallService });
+      mockFetch.mockImplementation(() =>
+        Promise.resolve(csvResponse(boundaryCsv, RECALLS_LAST_MODIFIED)),
+      );
+      const api00013a = makeRawRecall({
+        RecallNumber: '00013a',
+        RecallDate: '1999-11-04T00:00:00',
+        Title: 'CPSC, Fairlong International Recall Extension Cords',
+      });
+      const apiBoundaryPlus30 = makeRawRecall({
+        RecallNumber: '25910',
+        RecallDate: '2024-11-09T00:00:00',
+        Title: 'Boundary Recall Title',
+      });
+      const apiBoundaryMinus30 = makeRawRecall({
+        RecallNumber: '25909',
+        RecallDate: '2024-09-10T00:00:00',
+        Title: 'Boundary Recall Title',
+      });
+      const apiBoundaryPlus31 = makeRawRecall({
+        RecallNumber: '25911',
+        RecallDate: '2024-11-10T00:00:00',
+        Title: 'Boundary Recall Title',
+      });
+      mockSearch
+        .mockResolvedValueOnce([api00013a])
+        .mockResolvedValueOnce([apiBoundaryPlus30])
+        .mockResolvedValueOnce([apiBoundaryMinus30])
+        .mockResolvedValueOnce([apiBoundaryPlus31]);
+
+      expect(await boundaryService.lookupListingRecall('00-193', ctx)).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '00013a',
+        title: api00013a.Title,
+        rawRecall: api00013a,
+      });
+      expect(await boundaryService.lookupListingRecall('25-901', ctx)).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '25910',
+        title: apiBoundaryPlus30.Title,
+        rawRecall: apiBoundaryPlus30,
+      });
+      expect(await boundaryService.lookupListingRecall('25-901', ctx)).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '25909',
+        title: apiBoundaryMinus30.Title,
+        rawRecall: apiBoundaryMinus30,
+      });
+      const pastWindow = await boundaryService.lookupListingRecall('25-901', ctx);
+      expect(pastWindow.kind).toBe('missing');
+      await boundaryService.shutdown();
+    });
+
+    it('resolves warm and stale alternateNumbers from missing-recalls without blocking or breaking list deduplication', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-27T12:00:00Z'));
+
+      mockFetch.mockResolvedValueOnce(csvResponse(recallsFixtureCsv, RECALLS_LAST_MODIFIED));
+      const listResult = await service.getMissingRecallsForList(ctx);
+      expect(listResult.recalls.map((r) => r.recallNumber)).toEqual([
+        '26760',
+        '26418',
+        '26282',
+        '25466',
+        '16039',
+      ]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Fresh warm cache hits: 0 upstream requests.
+      expect(await service.lookupListingRecall('25-016', ctx)).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '25010',
+        title:
+          'NPW Group Recalls Halloween Projector Flashlights Due to Fire and Burn Hazards; Sold Exclusively at Target',
+      });
+      expect(await service.lookupListingRecall('00-194', ctx)).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '00061b',
+        title: "Ladies' Robes Recalled by HANRO USA",
+      });
+      expect((await service.lookupListingRecall('25-466', ctx)).kind).toBe('missing');
+      expect(await service.lookupListingRecall('00-061', ctx)).toEqual({ kind: 'none' });
+      expect(await service.lookupListingRecall('26-792', ctx)).toEqual({ kind: 'none' });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+
+      // Stale hit on alias_single returns immediately and triggers background 304 revalidation.
+      await vi.advanceTimersByTimeAsync(FRESHNESS_TTL_MS);
+      mockFetch.mockResolvedValueOnce(notModifiedResponse(RECALLS_LAST_MODIFIED));
+      const staleAlias = await service.lookupListingRecall('25-016', ctx);
+      expect(staleAlias).toEqual({
+        kind: 'alias_single',
+        canonicalNumber: '25010',
+        title:
+          'NPW Group Recalls Halloween Projector Flashlights Due to Fire and Burn Hazards; Sold Exclusively at Target',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('withdrawn remedies (No Remedy Available overrides)', () => {
+    const overridesCsv = [
+      '"Recall Number","Product Safety Warning Number","Date","Recall Heading","Name of product","Description","Hazard Description","Consumer Action","Remedy Type","Units","Incidents","Remedy","Sold At","Importers","Manufacturers","Distributors","Manufactured In","Custom Label","Custom Field"',
+      // 24069 BlendJet: date 1 day early (Dec 27 vs Dec 28), Dispose + No Remedy Available
+      '"24-069","","December 27, 2023","BlendJet Recalls 4.8 Million BlendJet 2 Portable Blenders Due to Fire and Laceration Hazards","BlendJet 2","Desc","Fire","","Dispose, No Remedy Available","4.8 million","329","The firm is no longer in business and the recall remedy is no longer available. Discard this product. Do not donate or resell.","Costco","","BlendJet","","China","",""',
+      // 25157 Triangle Tube: No Remedy Available only
+      '"25-157","","February 26, 2025","Triangle Tube Recalls Prestige and Aerco Esteem Gas Boilers Due to Carbon Monoxide (CO) Poisoning Hazard; Two Deaths Reported","Boilers","Desc","CO","","No Remedy Available","60,000","2 deaths","Triangle Tube is no longer in business, and the remedy is no longer available to consumers who have not already registered to receive it.","Distributors","Triangle Tube","Burnsen","","Belgium","",""',
+      // 16073 Altar'd State: listing still offers refund while primary already states unavailable
+      '"16-073","","January 13, 2016","Altar\'d State Recalls Monogrammed Coffee Mugs Due to Fire Hazard","Mugs","Desc","Fire","","Dispose, No Remedy Available","14,000","1","Consumers should immediately stop using the recalled coffee mugs and contact Altar\'d State for instructions on returning the product for a full refund.","Altar\'d State","Creative Co-Op","","Altar\'d State","China","",""',
+      // 15091 Rapala: blank listing remedy text
+      '"15-091","","March 5, 2015","Rapala Recalls StrikeMaster Ice Augers Due To Injury Hazard","Ice Augers","Desc","Injury","","No Remedy Available","3,000","None","","Cabela\'s","","Rapala","","United States","",""',
+      // 24006: already has No Remedy Available in primary API
+      '"24-006","","October 11, 2023","Already Withdrawn Product","Widget","Desc","Hazard","","No Remedy Available","100","None","Firm out of business.","","","","","","",""',
+      // 99001: title phrasing mismatch against primary API -> must NOT match
+      '"99-001","","January 1, 1999","CPSC, Acme Announce Recall of Lamps","Lamps","Desc","Shock","","No Remedy Available","500","None","Out of business.","","","","","","",""',
+      // 26792: non-NRA row with warning link
+      '"26-792","25-327","September 24, 2026","NEWDERY Power Banks","Power Banks","Desc","Fire","Old warning action","Refund","21,380","9","Contact NEWDERY for a refund.","","","","","","",""',
+    ].join('\n');
+
+    const api24069 = makeRawRecall({
+      RecallNumber: '24069',
+      RecallDate: '2023-12-28T00:00:00',
+      LastPublishDate: '2023-12-28T00:00:00',
+      Title:
+        'BlendJet Recalls 4.8 Million BlendJet 2 Portable Blenders Due to Fire and Laceration Hazards',
+      RemedyOptions: [{ Option: 'Replace' }],
+      Remedies: [{ Name: 'Contact BlendJet for a free replacement base.' }],
+    });
+    const api25157 = makeRawRecall({
+      RecallNumber: '25157',
+      RecallDate: '2025-02-27T00:00:00',
+      LastPublishDate: '2025-02-27T00:00:00',
+      Title:
+        'Triangle Tube Recalls Prestige and Aerco Esteem Gas Boilers Due to Carbon Monoxide (CO) Poisoning Hazard; Two Deaths Reported',
+      RemedyOptions: [{ Option: 'Repair' }],
+      Remedies: [{ Name: 'Contact Triangle Tube for a free boiler inspection.' }],
+    });
+    const api16073 = makeRawRecall({
+      RecallNumber: '16073',
+      RecallDate: '2016-01-14T00:00:00',
+      LastPublishDate: '2016-01-14T00:00:00',
+      Title: "Altar'd State Recalls Monogrammed Coffee Mugs Due to Fire Hazard",
+      RemedyOptions: [{ Option: 'Dispose' }],
+      Remedies: [
+        {
+          Name: 'The remedy is not available. Destroy and discard this product. The firm does not have the financial resources to fund the recall.',
+        },
+      ],
+    });
+    const api15091 = makeRawRecall({
+      RecallNumber: '15091',
+      RecallDate: '2015-03-06T00:00:00',
+      LastPublishDate: '2015-03-06T00:00:00',
+      Title: 'Rapala Recalls StrikeMaster Ice Augers Due To Injury Hazard',
+      RemedyOptions: [{ Option: 'Refund' }],
+      Remedies: [{ Name: 'Return to Rapala for a full refund or $700 credit.' }],
+    });
+    const api24006 = makeRawRecall({
+      RecallNumber: '24006',
+      RecallDate: '2023-10-12T00:00:00',
+      LastPublishDate: '2023-10-12T00:00:00',
+      Title: 'Already Withdrawn Product',
+      RemedyOptions: [{ Option: 'No Remedy Available' }],
+      Remedies: [{ Name: 'Firm out of business.' }],
+    });
+    const api99001Mismatch = makeRawRecall({
+      RecallNumber: '99001',
+      RecallDate: '1999-01-02T00:00:00',
+      LastPublishDate: '1999-01-02T00:00:00',
+      Title: 'Lamps Recalled by Acme',
+      RemedyOptions: [],
+    });
+
+    it('skips listing I/O when primary already has No Remedy Available, and loads CSV-only snapshot (0 Recall API calls) with 304 revalidation', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-27T12:00:00Z'));
+
+      // Primary already carries No Remedy Available -> 0 fetches even when completely cold.
+      const skipped = await service.getNoRemedyOverrideForRecall(api24006, ctx);
+      expect(skipped).toEqual({ unavailable: false });
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockSearch).not.toHaveBeenCalled();
+
+      // Cold lookup for 24069 fetches CSV ONLY (0 Recall API calls) and also warms warning-links.
+      mockFetch.mockImplementation((url: string, init?: RequestInit) => {
+        if (url === RECALLS_LISTING_URL) {
+          return Promise.resolve(
+            getHeader(init, 'If-Modified-Since') === RECALLS_LAST_MODIFIED
+              ? notModifiedResponse(RECALLS_LAST_MODIFIED)
+              : csvResponse(overridesCsv, RECALLS_LAST_MODIFIED),
+          );
+        }
+        if (url === WARNINGS_LISTING_URL) {
+          return Promise.resolve(csvResponse(warningsFixtureCsv, WARNINGS_LAST_MODIFIED));
+        }
+        return Promise.reject(new Error(`unexpected url: ${url}`));
+      });
+
+      const hit24069 = await service.getNoRemedyOverrideForRecall(api24069, ctx);
+      expect(hit24069.unavailable).toBe(false);
+      expect(hit24069.override).toEqual({
+        recallNumber: '24069',
+        normalizedTitle: normalizeNoticeTitleForDedup(api24069.Title),
+        remedyOptions: ['Dispose', 'No Remedy Available'],
+        remedyText:
+          'The firm is no longer in business and the recall remedy is no longer available. Discard this product. Do not donate or resell.',
+        listingDate: '2026-12-21',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockSearch).not.toHaveBeenCalled();
+
+      // Warm lookup for 25157, title-mismatched 99001, and getWarnings cross-links reuse cached snapshots.
+      const hit25157 = await service.getNoRemedyOverrideForRecall(api25157, ctx);
+      expect(hit25157.override?.remedyOptions).toEqual(['No Remedy Available']);
+      const missTitle = await service.getNoRemedyOverrideForRecall(api99001Mismatch, ctx);
+      expect(missTitle).toEqual({ unavailable: false });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      const warnings = await service.getWarnings(ctx, { includeCrossLinks: true });
+      expect(warnings.warnings.find((w) => w.warningNumber === '25327')?.supersededByRecall).toBe(
+        '26792',
+      );
+      // Only warnings CSV was fetched; warning-links was already warmed by getNoRemedyOverrideForRecall.
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      // Stale hit returns immediately and revalidates in background via If-Modified-Since 304.
+      await vi.advanceTimersByTimeAsync(FRESHNESS_TTL_MS);
+      const staleHit = await service.getNoRemedyOverrideForRecall(api24069, ctx);
+      expect(staleHit.unavailable).toBe(false);
+      expect(staleHit.override?.recallNumber).toBe('24069');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(getHeader(mockFetch.mock.calls[2]?.[1], 'If-Modified-Since')).toBe(
+        RECALLS_LAST_MODIFIED,
+      );
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
+    it('degrades getNoRemedyOverrideForRecall on cold timeout or CSV failure while always rethrowing caller abort', async () => {
+      vi.useFakeTimers();
+
+      // Pre-aborted signal rethrows immediately with 0 fetches.
+      const preAborted = new AbortController();
+      preAborted.abort(new DOMException('Pre-aborted override', 'AbortError'));
+      await expect(
+        service.getNoRemedyOverrideForRecall(
+          api24069,
+          createMockContext({ signal: preAborted.signal }),
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      // Cold timeout degrades cleanly and shared load warms cache for next caller.
+      let resolveCsv!: (res: Response) => void;
+      mockFetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveCsv = resolve;
+          }),
+      );
+      const timedOutPromise = service.getNoRemedyOverrideForRecall(api24069, ctx);
+      await vi.advanceTimersByTimeAsync(COLD_DIFF_WAIT_MS);
+      expect(await timedOutPromise).toMatchObject({ unavailable: true });
+
+      // Mid-flight caller abort while waiting on same load MUST rethrow!
+      const callerAbort = new AbortController();
+      const abortingCall = service.getNoRemedyOverrideForRecall(
+        api24069,
+        createMockContext({ signal: callerAbort.signal }),
+      );
+      const reason = new DOMException('Caller aborted override wait', 'AbortError');
+      callerAbort.abort(reason);
+      await expect(abortingCall).rejects.toBe(reason);
+
+      resolveCsv(csvResponse(overridesCsv, RECALLS_LAST_MODIFIED));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const warmAfter = await service.getNoRemedyOverrideForRecall(api24069, ctx);
+      expect(warmAfter.unavailable).toBe(false);
+      expect(warmAfter.override?.recallNumber).toBe('24069');
+
+      // CSV error degrades cleanly on fresh service.
+      const errService = new CpscListingService({ recallService });
+      mockFetch.mockResolvedValueOnce(new Response('not found', { status: 404 }));
+      const errResult = await errService.getNoRemedyOverrideForRecall(api24069, ctx);
+      expect(errResult.unavailable).toBe(true);
+      expect(errResult.override).toBeUndefined();
+      await errService.shutdown();
+    });
+
+    it('exposes noRemedyOverrides and overriddenNoRemedyRecalls from getMissingRecallsForList with 0 extra requests and preserves overrides on degraded full diff', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-27T12:00:00Z'));
+
+      mockFetch.mockResolvedValueOnce(csvResponse(overridesCsv, RECALLS_LAST_MODIFIED));
+      mockSearch.mockResolvedValueOnce([
+        api24069,
+        api25157,
+        api16073,
+        api15091,
+        api24006,
+        api99001Mismatch,
+      ]);
+
+      const result = await service.getMissingRecallsForList(ctx);
+      expect(result.degradedReason).toBeUndefined();
+      expect(result.noRemedyOverrides?.size).toBe(6);
+      // Only the 4 matching records lacking No Remedy Available in primary API (excludes 24006 and title-mismatched 99001).
+      expect(result.overriddenNoRemedyRecalls?.map((r) => r.RecallNumber)).toEqual([
+        '24069',
+        '25157',
+        '16073',
+        '15091',
+      ]);
+      // Stored raw primary records keep original RemedyOptions so applyNoRemedyOverride stays uniform.
+      expect(result.overriddenNoRemedyRecalls?.[0]?.RemedyOptions).toEqual([{ Option: 'Replace' }]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+
+      // 304 revalidation keeps overriddenNoRemedyRecalls & noRemedyOverrides with 0 Recall API calls.
+      await vi.advanceTimersByTimeAsync(FRESHNESS_TTL_MS);
+      mockFetch.mockResolvedValueOnce(notModifiedResponse(RECALLS_LAST_MODIFIED));
+      const stale = await service.getMissingRecallsForList(ctx);
+      expect(stale.overriddenNoRemedyRecalls?.map((r) => r.RecallNumber)).toEqual([
+        '24069',
+        '25157',
+        '16073',
+        '15091',
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+
+      // Fresh service: when full Recall API diff times out AFTER CSV completed, degraded result still carries noRemedyOverrides!
+      const slowApiService = new CpscListingService({ recallService });
+      let resolveSlowApi!: (recalls: RawRecall[]) => void;
+      mockFetch.mockResolvedValueOnce(csvResponse(overridesCsv, RECALLS_LAST_MODIFIED));
+      mockSearch.mockImplementationOnce(
+        () =>
+          new Promise<RawRecall[]>((resolve) => {
+            resolveSlowApi = resolve;
+          }),
+      );
+      const degradedPromise = slowApiService.getMissingRecallsForList(ctx);
+      await vi.advanceTimersByTimeAsync(COLD_DIFF_WAIT_MS);
+      const degraded = await degradedPromise;
+      expect(degraded.degradedReason).toBe('loading');
+      expect(degraded.overriddenNoRemedyRecalls).toBeUndefined();
+      expect(degraded.noRemedyOverrides?.get('24069')?.remedyOptions).toEqual([
+        'Dispose',
+        'No Remedy Available',
+      ]);
+      expect(degraded.listingDate).toBe('2026-12-21');
+
+      resolveSlowApi([api24069]);
+      await vi.advanceTimersByTimeAsync(0);
+      await slowApiService.shutdown();
+    });
+
+    it('warms no-remedy-overrides from getWarnings cross-links and cold lookupListingRecall so follow-up override checks issue 0 CSV fetches', async () => {
+      mockFetch.mockImplementation((url: string) => {
+        if (url === WARNINGS_LISTING_URL) {
+          return Promise.resolve(csvResponse(warningsFixtureCsv, WARNINGS_LAST_MODIFIED));
+        }
+        if (url === RECALLS_LISTING_URL) {
+          return Promise.resolve(csvResponse(overridesCsv, RECALLS_LAST_MODIFIED));
+        }
+        return Promise.reject(new Error(`unexpected url: ${url}`));
+      });
+
+      await service.getWarnings(ctx, { includeCrossLinks: true });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      // getNoRemedyOverrides & getNoRemedyOverrideForRecall reuse the snapshot warmed above (0 fetches).
+      const mapResult = await service.getNoRemedyOverrides(ctx);
+      expect(mapResult.unavailable).toBe(false);
+      expect(mapResult.listingDate).toBe('2026-12-21');
+      expect(mapResult.overrides?.get('24069')?.remedyOptions).toEqual([
+        'Dispose',
+        'No Remedy Available',
+      ]);
+      const overrideHit = await service.getNoRemedyOverrideForRecall(api25157, ctx);
+      expect(overrideHit.override?.remedyOptions).toEqual(['No Remedy Available']);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockSearch).not.toHaveBeenCalled();
+
+      // Fresh service: cold lookupListingRecall also warms no-remedy-overrides from the same CSV download.
+      const coldAliasService = new CpscListingService({ recallService });
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValueOnce(csvResponse(overridesCsv, RECALLS_LAST_MODIFIED));
+      mockSearch.mockResolvedValueOnce([api24069]);
+
+      const lookupRes = await coldAliasService.lookupListingRecall('99-999', ctx);
+      expect(lookupRes).toEqual({ kind: 'none' });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      const postLookupOverride = await coldAliasService.getNoRemedyOverrideForRecall(api24069, ctx);
+      expect(postLookupOverride.unavailable).toBe(false);
+      expect(postLookupOverride.override?.recallNumber).toBe('24069');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await coldAliasService.shutdown();
     });
   });
 

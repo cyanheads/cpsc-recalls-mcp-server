@@ -90,6 +90,8 @@ vi.mock('@/services/cpsc-recall/cpsc-listing-service.js', async (importOriginal)
 import {
   getCpscListingService,
   type ListingRecall,
+  type NoRemedyOverride,
+  normalizeNoticeTitleForDedup,
   type SafetyWarning,
 } from '@/services/cpsc-recall/cpsc-listing-service.js';
 import { getCpscRecallService } from '@/services/cpsc-recall/cpsc-recall-service.js';
@@ -1354,6 +1356,7 @@ describe('cpsc_get_recent', () => {
           {
             warnings_found: 900000001,
             listing_date: 'MCPPARITY7Z',
+            warnings_listing_date: 'MCPPARITY8Z',
           },
         ),
       );
@@ -1368,9 +1371,277 @@ describe('cpsc_get_recent', () => {
         'MCPPARITY6Z',
         '900000001',
         'MCPPARITY7Z',
+        'MCPPARITY8Z',
       ]) {
         expect(text).toContain(sentinel);
       }
+    });
+  });
+
+  describe('warning listing lag and warnings_listing_date (#56)', () => {
+    it('discloses lag for wholly-after empty warning windows instead of claiming none were issued', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [makeWarning({ warningDate: '2026-12-17' })],
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+
+        const result = await runToolContract(cpscGetRecent, {
+          days: 7,
+          notice_type: 'warning',
+        });
+
+        expect(result.isError).toBeFalsy();
+        const sc = result.structuredContent as {
+          total_found: number;
+          listing_date: string;
+          notice: string;
+        };
+        expect(sc.total_found).toBe(0);
+        expect(sc.listing_date).toBe('2026-12-21');
+        expect(sc.notice).not.toContain('were issued between');
+        expect(sc.notice).toContain('2026-12-21');
+        expect(sc.notice).toContain('not in the listing yet');
+        expect(wireText(result)).toContain('2026-12-21');
+        expect(wireText(result)).not.toContain('were issued between');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('discloses lag for straddling empty warning windows and non-empty warning windows past listingDate', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [makeWarning({ warningDate: '2026-12-10' })],
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+
+        const straddlingEmpty = await runToolContract(cpscGetRecent, {
+          days: 15,
+          notice_type: 'warning',
+        });
+        const straddleNotice = (straddlingEmpty.structuredContent as { notice: string }).notice;
+        expect(straddleNotice).not.toContain('were issued between');
+        expect(straddleNotice).toContain('2026-12-18');
+        expect(straddleNotice).toContain('2026-12-21');
+        expect(straddleNotice).toContain('not in the listing yet');
+
+        mockGetWarnings.mockResolvedValueOnce({
+          warnings: [makeWarning({ warningDate: '2026-12-17' })],
+          listingDate: '2026-12-21',
+          crossLinksUnavailable: false,
+        });
+
+        const nonEmpty = await runToolContract(cpscGetRecent, {
+          days: 30,
+          notice_type: 'warning',
+        });
+        expect(nonEmpty.structuredContent).toMatchObject({
+          total_found: 1,
+          listing_date: '2026-12-21',
+          notice: expect.stringContaining('after 2026-12-21'),
+        });
+        expect(wireText(nonEmpty)).toContain('after 2026-12-21');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('emits warnings_listing_date and lag disclosure on recall mode when warnings_found is 0 or positive, and omits lag when current or undated', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2027-01-01T12:00:00Z'));
+        mockGetRecent.mockResolvedValueOnce([
+          makeRaw({ RecallNumber: '27100', RecallDate: '2026-12-30T00:00:00' }),
+        ]);
+        mockGetWarningsForRecallCount.mockResolvedValueOnce({
+          warnings: [makeWarning({ warningDate: '2026-12-17' })],
+          listingDate: '2026-12-21',
+          unavailable: false,
+        });
+
+        const zeroWarningsLag = await runToolContract(cpscGetRecent, { days: 7 });
+        expect(zeroWarningsLag.isError).toBeFalsy();
+        expect(zeroWarningsLag.structuredContent).toMatchObject({
+          total_found: 1,
+          warnings_found: 0,
+          warnings_listing_date: '2026-12-21',
+          notice: expect.stringContaining('2026-12-21'),
+        });
+        expect(zeroWarningsLag.structuredContent).not.toHaveProperty('listing_date');
+        const zeroText = wireText(zeroWarningsLag);
+        expect(zeroText).toContain('# Recent CPSC Recalls');
+        expect(zeroText).toContain('Stop-use warnings in this window: 0');
+        expect(zeroText).toContain('Warning listing updated: 2026-12-21');
+        expect(zeroText).toContain('after 2026-12-21');
+
+        mockGetRecent.mockResolvedValueOnce([
+          makeRaw({ RecallNumber: '27100', RecallDate: '2026-12-30T00:00:00' }),
+        ]);
+        mockGetWarningsForRecallCount.mockResolvedValueOnce({
+          warnings: [makeWarning({ warningDate: '2026-12-17' })],
+          listingDate: '2026-12-21',
+          unavailable: false,
+        });
+
+        const positiveWarningsLag = await runToolContract(cpscGetRecent, { days: 30 });
+        expect(positiveWarningsLag.structuredContent).toMatchObject({
+          warnings_found: 1,
+          warnings_listing_date: '2026-12-21',
+          notice: expect.stringContaining('after 2026-12-21'),
+        });
+        expect((positiveWarningsLag.structuredContent as { notice: string }).notice).toContain(
+          '1 CPSC stop-use product safety warning',
+        );
+
+        vi.setSystemTime(new Date('2026-12-21T12:00:00Z'));
+        mockGetRecent.mockResolvedValueOnce([
+          makeRaw({ RecallNumber: '27100', RecallDate: '2026-12-20T00:00:00' }),
+        ]);
+        mockGetWarningsForRecallCount.mockResolvedValueOnce({
+          warnings: [],
+          listingDate: '2026-12-21',
+          unavailable: false,
+        });
+
+        const currentListing = await runToolContract(cpscGetRecent, { days: 7 });
+        expect(currentListing.structuredContent).toMatchObject({
+          warnings_found: 0,
+          warnings_listing_date: '2026-12-21',
+        });
+        expect(currentListing.structuredContent).not.toHaveProperty('notice');
+        expect(wireText(currentListing)).toContain('Warning listing updated: 2026-12-21');
+
+        mockGetRecent.mockResolvedValueOnce([makeRaw()]);
+        mockGetWarningsForRecallCount.mockResolvedValueOnce({
+          warnings: [],
+          unavailable: true,
+          unavailableDetail: 'timeout',
+        });
+
+        const unavailableWarnings = await runToolContract(cpscGetRecent, { days: 7 });
+        expect(unavailableWarnings.structuredContent).not.toHaveProperty('warnings_listing_date');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('withdrawn remedies No Remedy Available (#60)', () => {
+    it('applies noRemedyOverrides to primary recent recalls and escapes data_quality_notes in content[]', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-03-20T12:00:00Z'));
+        const blendJet = makeRaw({
+          RecallNumber: '24069',
+          RecallDate: '2026-03-19T00:00:00',
+          Title: 'BlendJet Recalls Portable Blenders',
+          Remedies: [{ Name: 'Contact BlendJet for a free replacement base.' }],
+          RemedyOptions: [{ Option: 'Replace' }],
+        });
+        const normal = makeRaw({
+          RecallNumber: '26301',
+          RecallDate: '2026-03-18T00:00:00',
+          Title: 'Normal Recall',
+          RemedyOptions: [{ Option: 'Refund' }],
+        });
+        const overrides = new Map<string, NoRemedyOverride>([
+          [
+            '24069',
+            {
+              recallNumber: '24069',
+              normalizedTitle: normalizeNoticeTitleForDedup(blendJet.Title),
+              remedyOptions: ['Dispose', 'No Remedy Available'],
+              remedyText: 'Firm *closed* [discard] now.',
+              listingDate: '2026-03-20',
+            },
+          ],
+        ]);
+        mockGetRecent.mockResolvedValueOnce([blendJet, normal]);
+        mockGetMissingRecallsForList.mockResolvedValueOnce({
+          recalls: [],
+          noRemedyOverrides: overrides,
+        });
+
+        const result = await runToolContract(cpscGetRecent, { days: 10 });
+
+        expect(result.isError).toBeFalsy();
+        const sc = result.structuredContent as {
+          recalls: Array<{
+            recall_number: string;
+            remedy_options: string[];
+            data_quality_notes: string[];
+          }>;
+        };
+        expect(sc.recalls[0]).toMatchObject({
+          recall_number: '24069',
+          remedy_options: ['Dispose', 'No Remedy Available'],
+          data_quality_notes: [expect.stringContaining('Firm *closed* [discard] now.')],
+        });
+        expect(sc.recalls[1]).toMatchObject({
+          recall_number: '26301',
+          remedy_options: ['Refund'],
+          data_quality_notes: [],
+        });
+        const text = wireText(result);
+        expect(text).toContain('Remedy: Dispose, No Remedy Available');
+        expect(text).toContain('Firm \\*closed\\* \\[discard\\] now.');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('discloses unchecked withdrawn-remedy status when degraded without cached overrides, and applies cached overrides when present', async () => {
+      mockGetRecent.mockResolvedValueOnce([makeRaw()]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        degradedReason: 'unavailable',
+        degradedDetail: 'timeout',
+      });
+
+      const noOverrides = await runToolContract(cpscGetRecent, { days: 7 });
+      expect((noOverrides.structuredContent as { notice: string }).notice).toContain(
+        'withdrawn-remedy status could not be checked',
+      );
+
+      const raw25157 = makeRaw({
+        RecallNumber: '25157',
+        Title: 'Triangle Tube Boilers',
+        RemedyOptions: [{ Option: 'Repair' }],
+      });
+      const cachedOverrides = new Map<string, NoRemedyOverride>([
+        [
+          '25157',
+          {
+            recallNumber: '25157',
+            normalizedTitle: normalizeNoticeTitleForDedup(raw25157.Title),
+            remedyOptions: ['No Remedy Available'],
+            remedyText: 'Triangle Tube is no longer in business.',
+            listingDate: '2026-12-21',
+          },
+        ],
+      ]);
+      mockGetRecent.mockResolvedValueOnce([raw25157]);
+      mockGetMissingRecallsForList.mockResolvedValueOnce({
+        recalls: [],
+        degradedReason: 'loading',
+        degradedDetail: 'loading',
+        noRemedyOverrides: cachedOverrides,
+      });
+
+      const withCached = await runToolContract(cpscGetRecent, { days: 7 });
+      const sc = withCached.structuredContent as {
+        recalls: Array<{ remedy_options: string[] }>;
+        notice: string;
+      };
+      expect(sc.recalls[0]!.remedy_options).toEqual(['No Remedy Available']);
+      expect(sc.notice).not.toContain('withdrawn-remedy status could not be checked');
     });
   });
 });

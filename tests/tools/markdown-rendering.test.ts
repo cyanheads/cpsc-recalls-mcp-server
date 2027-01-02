@@ -394,4 +394,74 @@ describe.each([
     expect(visible(reportsHtml)).toContain('H_100**X');
     expect(visible(reportsHtml)).toContain('Investigating Model_H *Deluxe*');
   });
+
+  it('keeps deduplicated and blank image captions, escaped data_quality_notes, and warnings_listing_date faithful across CommonMark/GFM (#56, #60, #73)', () => {
+    const detailBlocks = cpscGetRecall.format!(
+      cpscGetRecall.output.parse({
+        ...record,
+        images: [
+          { url: 'https://x.gov/1.png', caption: 'Recalled *Toy*' },
+          { url: 'https://x.gov/2.png', caption: 'Recalled *Toy*' },
+          { url: 'https://x.gov/3.png', caption: '' },
+          { url: 'https://x.gov/4.png', caption: 'Recalled *Toy*' },
+        ],
+        data_quality_notes: [
+          'CPSC listing marks remedy unavailable. Listing remedy text: Visit www.example.com/a*b* and discard *item* [now] `v_1`.',
+        ],
+      }),
+    );
+    const detailMd = detailBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('');
+    const detailHtml = render(detailMd);
+    expect(visible(detailHtml)).toContain(
+      'Listing remedy text: Visit www.example.com/a*b* and discard *item* [now] `v_1`.',
+    );
+    expect(hrefs(detailHtml)).toContain('http://www.example.com/a*b');
+    expect(detailHtml).not.toContain('<blockquote>\n</blockquote>');
+    expect(detailHtml).not.toContain('<blockquote></blockquote>');
+    // Lazy-continuation invariant on deduplicated image output.
+    const detailLines = detailMd.split('\n');
+    for (const [i, line] of detailLines.entries()) {
+      const next = detailLines[i + 1];
+      if (!line.startsWith('>') || next === undefined) continue;
+      expect(next.startsWith('>') || next === '').toBe(true);
+    }
+
+    const parsedImages = tokens(commonMarkIt, detailMd)
+      .filter((token) => token.type === 'image')
+      .map((token) => ({
+        src: token.attrGet('src'),
+        caption: token.children?.map((child) => child.content).join(''),
+      }));
+    expect(parsedImages).toEqual([
+      { src: 'https://x.gov/1.png', caption: 'Recalled *Toy*' },
+      { src: 'https://x.gov/2.png', caption: 'Recalled *Toy*' },
+      { src: 'https://x.gov/3.png', caption: '' },
+      { src: 'https://x.gov/4.png', caption: 'Recalled *Toy*' },
+    ]);
+
+    const recentBlocks = cpscGetRecent.format!(
+      cpscGetRecent.output.parse({
+        ...page,
+        warnings_found: 0,
+        warnings_listing_date: '2026-12-21',
+        recalls: [
+          {
+            ...record,
+            hazards: ['Burn hazard'],
+            products: ['Model_X *Pro*'],
+            data_quality_notes: [
+              'Listing remedy text: Discard *item* [now] via www.example.com/a*b*.',
+            ],
+          },
+        ],
+      }),
+    );
+    const recentHtml = render(recentBlocks.map((b) => (b.type === 'text' ? b.text : '')).join(''));
+    expect(visible(recentHtml)).toContain('Recent CPSC Recalls');
+    expect(visible(recentHtml)).toContain('Warning listing updated: 2026-12-21');
+    expect(visible(recentHtml)).toContain(
+      'Listing remedy text: Discard *item* [now] via www.example.com/a*b*.',
+    );
+    expect(hrefs(recentHtml)).toContain('http://www.example.com/a*b');
+  });
 });
