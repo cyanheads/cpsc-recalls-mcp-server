@@ -6,6 +6,11 @@
 **Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
+**Visibility:** public
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `bun run devcheck`
+**Ships to:** npm, the MCP Registry, and GHCR, on release
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -44,24 +49,26 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## Patterns
 
-The five registered tools live in `src/mcp-server/tools/definitions/`:
+The six registered tools live in `src/mcp-server/tools/definitions/`:
 
-- `cpsc-search-recalls.tool.ts` searches formal recalls (`notice_type: "recall"`, merging supplemental listing recalls and reporting `warnings_found`) or stop-use product safety warnings (`notice_type: "warning"`). It combines normalized text filters, 4-field `hazard_search` (hazards, products, remedies, titles), whole-word `manufacturer_country`, date bounds, remedy category, and UPC filters before optional pre-paging `include: ["counts"]` / `include: ["description"]` and offset pagination (default 20, cap 500). Incident narrative matches include reports and denials; check UPCs in flattened tables one barcode at a time and confirm numeric matches against the full recall.
-- `cpsc-get-recall.tool.ts` normalizes recall or warning numbers copied from CPSC notices before exact lookup, distinguishes quoted source text from server guidance, checks the supplemental recall listing on primary recall misses, and emits cross-type `not_found` hints when a number exists under the other `notice_type`. If a description is missing, product names and image captions can still identify a model.
-- `cpsc-get-recent.tool.ts` counts UTC calendar dates through today (both bounds inclusive) for recent recalls (merging supplemental listing recalls and reporting `warnings_found`) or recent stop-use warnings (`notice_type: "warning"`). Its products are names only; list pages default to 20 and cap at 1,000.
+- `cpsc-search-recalls.tool.ts` searches formal recalls (`notice_type: "recall"`, merging supplemental listing recalls, applying listing-derived `No Remedy Available` overrides before `remedy_option` filtering and `counts`, and reporting `warnings_found` plus `warnings_listing_date` with lag disclosures) or stop-use product safety warnings (`notice_type: "warning"`). It combines `query` (6 fields: title, product names, and all four company roles, excluding descriptions — recommended first before narrowing with `title_search` or role filters), normalized text filters (with hyphenated-word spaced/joined matching at word boundaries while numeric codes stay literal), 4-field `hazard_search` (hazards, products, remedies, titles), whole-word `manufacturer_country`, date bounds (including inclusive end-of-day `updated_end` via `T23:59:59.997`), remedy category, and UPC filters before optional pre-paging `include: ["counts"]` / `include: ["description"]` and offset pagination (default 20, cap 500). Incident narrative matches include reports and denials; check UPCs in flattened tables one barcode at a time and confirm numeric matches against the full recall.
+- `cpsc-get-recall.tool.ts` normalizes recall or warning numbers copied from CPSC notices before exact lookup, distinguishes quoted source text from server guidance (omitting consecutive duplicate or blank image-caption blockquotes), checks the supplemental recall listing on primary recall misses (resolving 1-to-1 alternate listing numbers with provenance and listing 1-to-many joint announcement numbers on `not_found`), runs a bounded CSV-only check for listing `No Remedy Available` overrides (updating `remedy_options` while preserving primary text, `consumer_contact`, and `last_updated`), and emits cross-type `not_found` hints plus warning-listing lag hints when `today > listing_date`. If a description is missing, product names and image captions can still identify a model.
+- `cpsc-get-recent.tool.ts` counts UTC calendar dates through today (both bounds inclusive) for recent recalls (merging supplemental listing recalls, applying listing `No Remedy Available` overrides, and reporting `warnings_found` plus `warnings_listing_date` with lag disclosures) or recent stop-use warnings (`notice_type: "warning"`). Its products are names only; list pages default to 20 and cap at 1,000.
 - `cpsc-search-penalties.tool.ts` searches and lists CPSC civil and criminal enforcement penalties (FY 1977–present), deduplicated and ordered newest-first (dated by `penalty_date`, undated by `fiscal_year`, with date bounds excluding undated rows), defaulting to 20 and capping at 500 per page.
-- `cpsc-search-reports.tool.ts` searches unverified public consumer incident reports on SaferProducts.gov by keyword, publication date, and severity (`"Injury"` umbrella or exact category), returning pre-paging `counts_by_severity`/`counts_by_year` and the 16 CFR 1102.42 disclaimer, defaulting to 20 and capping at 200 per page.
+- `cpsc-search-reports.tool.ts` searches unverified public consumer incident reports on SaferProducts.gov by keyword (every-word matching with internal dash/slash → space normalization preserving 1-char/1-char pairs, leading/trailing separators, and `AT&T`), publication date, and severity (`"Injury"` umbrella or exact category), returning optional unverified `upc` alongside pre-paging `counts_by_severity`/`counts_by_year` and the 16 CFR 1102.42 disclaimer (excluding location PII, serial numbers, and victim sex), defaulting to 20 and capping at 200 per page.
+- `cpsc-search-violations.tool.ts` searches and lists CPSC Notices of Violation (2009–present) by `firm`, `product`, `model`, `citation` (folding `C.F.R.`/`U.S.C.` and ignoring `§`), `requested_action` (15 canonical actions with `"recall"` as an umbrella over `"recall"`, `"consumer_level_recall"`, and `"distribution_level_recall"`), and `month_start`/`month_end` (`YYYY-MM`), ordered newest-first without deduplicating rows, surfacing `source_updated` vs `data_through` and the staff-request non-completion caveat, defaulting to 20 and capping at 500 per page.
 
-All five tools declare typed error contracts and draw on four services initialized in `setup()` (`src/index.ts`):
+All six tools declare typed error contracts and draw on five services initialized in `setup()` (`src/index.ts`):
 
 - `CpscRecallService` (`getCpscRecallService()`) — stateless per-request client for the primary `saferproducts.gov` Recall API (50 s per-call deadline, exact recall-number match, HTML text normalization preserving URLs).
-- `CpscListingService` (`getCpscListingService()`) — shared conditional CSV listing service (`If-Modified-Since` 304, `BoundedCache`, service-owned single-flight refresh controllers) supplying missing recalls, stop-use warnings, and `superseded_by_recall` cross-links; torn down cleanly by `shutdownCpscListingService()` in `teardown()`.
+- `CpscListingService` (`getCpscListingService()`) — shared conditional CSV listing service (`If-Modified-Since` 304, `BoundedCache`, service-owned single-flight refresh controllers) supplying missing recalls, alternate listing recall numbers, withdrawn-remedy (`No Remedy Available`) overrides, stop-use warnings, and `superseded_by_recall` cross-links; torn down cleanly by `shutdownCpscListingService()` in `teardown()`.
 - `CpscPenaltyService` (`getCpscPenaltyService()`) — `saferproducts.gov` Penalty API client with deduplication, sentinel cleanup, and a 15-minute `BoundedCache`.
-- `CpscReportsService` (`getCpscReportsService()`) — SaferProducts.gov 3-step ASP.NET Core session CSV export client with mixed-width parsing, PII column exclusion, and a 10-minute per-query `BoundedCache`.
+- `CpscReportsService` (`getCpscReportsService()`) — SaferProducts.gov 3-step ASP.NET Core session CSV export client with dash/slash and `&` query normalization, mixed-width parsing, optional unverified `upc`, PII/serial/sex column exclusion, and a 10-minute per-query `BoundedCache`.
+- `CpscViolationsService` (`getCpscViolationsService()`) — lazy conditional loader for the cpsc.gov Notices of Violation `.xlsx` workbook (zero-dependency `node:zlib` ZIP/OOXML parser with zip-bomb bounds, visible `NOV Data` sheet, `FIRM ADDRESS`/`FIRM CITY` exclusion, two-stage HTTP 304 revalidation, 24 h freshness / 48 MiB `BoundedCache`); torn down cleanly by `shutdownCpscViolationsService()` in `teardown()`.
 
 Shared tool/service helpers live in `src/mcp-server/tools/` (`count-paging.ts`, `text-match.ts`, `recall-notice.ts`, `recall-product.ts`, `matches-upc.ts`, `markdown-escape.ts`) and `src/services/cpsc-recall/csv-parser.ts`. All recall/warning tools keep the original notice address when present, flag malformed links, and label server-derived `cpsc_url_corrected` URLs. Search and detail retain each product's optional classification strings and keep UPCs at recall level. The only resource is the published skill `skill://cpsc-recalls-guide/SKILL.md`, served from root `skills/` (`createApp({ skills: 'skills' })` in `src/index.ts`). There are no prompts.
 
-Two optional startup switches in `src/index.ts` select the advertised tool schemas. Both default to `true`. Set `CPSC_CLAMP_LIMITS=false` to enforce each list tool's page cap in validation (500 search recalls/penalties, 1,000 recent notices, 200 incident reports), or `CPSC_NORMALIZE_RECALL_NUMBERS=false` to require canonical recall/warning numbers. Each clamp or changed recall number emits a log and increments a counter.
+Two optional startup switches in `src/index.ts` select the advertised tool schemas. Both default to `true`. Set `CPSC_CLAMP_LIMITS=false` to enforce each list tool's page cap in validation (500 search recalls, violations, or penalties; 1,000 recent notices; 200 incident reports), or `CPSC_NORMALIZE_RECALL_NUMBERS=false` to require canonical recall/warning numbers. Each clamp or changed recall number emits a log and increments a counter.
 
 `skills/cpsc-recalls-guide/SKILL.md` carries what the tool descriptions don't: search-formulation gates (one empty search is not "not recalled"), recall-number and identifier quirks, and the jurisdiction edges. Edit it with the `add-skill` skill, and re-check its gates against live tool behavior with `field-test`.
 
@@ -98,7 +105,7 @@ await createApp({
 
 `sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Add `require: 'stateful'` when a tool asks the caller for input mid-handler via `ctx.requestInput`: startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
 
-`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). This server wires `teardown()` in `src/index.ts` to call `shutdownCpscListingService()`, which aborts and awaits settlement of every active service-owned CSV listing refresh controller.
+`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling). This server wires `teardown()` in `src/index.ts` to call `shutdownCpscListingService()` and `shutdownCpscViolationsService()` via `Promise.allSettled()`, which abort and await settlement of every active service-owned refresh controller.
 
 ---
 
@@ -169,7 +176,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ```text
 src/
-  index.ts                              # createApp() entry point — registers 5 tools, inits 4 services, wires teardown
+  index.ts                              # createApp() entry point — registers 6 tools, inits 5 services, wires teardown
   mcp-server/
     tools/
       count-paging.ts                   # List tool limit schemas, offset slicing, and cap notices
@@ -177,19 +184,20 @@ src/
       matches-upc.ts                    # Structured UPCs and barcode candidates in descriptions
       recall-notice.ts                  # Notice links, FY URL derivation, corrections, and provenance
       recall-product.ts                 # Search and detail product rows
-      text-match.ts                     # Normalized word matching, SQL Server classes, and country normalization
+      text-match.ts                     # Normalized word/hyphen matching, SQL Server classes, and country normalization
       definitions/
-        cpsc-search-recalls.tool.ts     # Search recalls and stop-use warnings by product, org, hazard, country, date
+        cpsc-search-recalls.tool.ts     # Search recalls and stop-use warnings by query, product, org, hazard, country, date
         cpsc-get-recall.tool.ts         # Full detail for one recall or stop-use warning by number
         cpsc-get-recent.tool.ts         # Recent recalls and stop-use warnings feed (UTC date window)
         cpsc-search-penalties.tool.ts   # Search civil and criminal CPSC enforcement penalties
         cpsc-search-reports.tool.ts     # Search unverified SaferProducts.gov public incident reports
+        cpsc-search-violations.tool.ts  # Search CPSC Notices of Violation (2009–present)
   services/
     cpsc-penalty/
       cpsc-penalty-service.ts           # CPSC Penalty API client, dedup, sentinel cleanup, 15-min BoundedCache
       types.ts                          # Raw penalty API and domain types
     cpsc-recall/
-      cpsc-listing-service.ts           # Conditional CSV listing service (missing recalls, warnings, cross-links, shutdown)
+      cpsc-listing-service.ts           # Conditional CSV listing service (missing recalls, alternates, No Remedy overrides, warnings, cross-links, shutdown)
       cpsc-recall-service.ts            # Primary CPSC Recall API client (50 s per-call deadline, exact recall-number match)
       csv-parser.ts                     # Zero-dependency linear-time RFC-4180 CSV parser (mixed-width aware)
       normalize-text.ts                 # CPSC HTML markup and character codes to plain text
@@ -198,6 +206,10 @@ src/
     cpsc-reports/
       cpsc-reports-service.ts           # SaferProducts.gov 3-step session CSV export client, 10-min per-query BoundedCache
       types.ts                          # Incident report domain types and severity filter options
+    cpsc-violations/
+      cpsc-violations-service.ts        # Conditional cpsc.gov NOV .xlsx loader, two-stage 304 revalidation, 48 MiB BoundedCache, shutdown
+      types.ts                          # NOV domain types, 15 canonical requested actions, citation normalization
+      xlsx-parser.ts                    # Zero-dependency node:zlib ZIP reader and linear-time OOXML parser with zip-bomb bounds
 ```
 
 ---

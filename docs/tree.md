@@ -1,6 +1,6 @@
 # cpsc-recalls-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 20:11:37
+Generated on: 2027-01-02 00:50:58
 
 ```text
 cpsc-recalls-mcp-server/
@@ -153,7 +153,8 @@ cpsc-recalls-mcp-server/
 │   │       │   ├── cpsc-get-recent.tool.ts
 │   │       │   ├── cpsc-search-penalties.tool.ts
 │   │       │   ├── cpsc-search-recalls.tool.ts
-│   │       │   └── cpsc-search-reports.tool.ts
+│   │       │   ├── cpsc-search-reports.tool.ts
+│   │       │   └── cpsc-search-violations.tool.ts
 │   │       ├── count-paging.ts
 │   │       ├── markdown-escape.ts
 │   │       ├── matches-upc.ts
@@ -171,9 +172,13 @@ cpsc-recalls-mcp-server/
 │   │   │   ├── normalize-text.ts
 │   │   │   ├── remedy-options.ts
 │   │   │   └── types.ts
-│   │   └── cpsc-reports/
-│   │       ├── cpsc-reports-service.ts
-│   │       └── types.ts
+│   │   ├── cpsc-reports/
+│   │   │   ├── cpsc-reports-service.ts
+│   │   │   └── types.ts
+│   │   └── cpsc-violations/
+│   │       ├── cpsc-violations-service.ts
+│   │       ├── types.ts
+│   │       └── xlsx-parser.ts
 │   └── index.ts
 ├── tests/
 │   ├── fixtures/
@@ -181,6 +186,7 @@ cpsc-recalls-mcp-server/
 │   │   ├── recalls-listing-sample.csv
 │   │   ├── reports-recall-first.csv
 │   │   ├── reports-sample.csv
+│   │   ├── violations-sample.xlsx
 │   │   └── warnings-listing-sample.csv
 │   ├── prompts/
 │   ├── resources/
@@ -194,8 +200,11 @@ cpsc-recalls-mcp-server/
 │   │   │   ├── cpsc-recall-service.test.ts
 │   │   │   ├── csv-parser.test.ts
 │   │   │   └── normalize-text.test.ts
-│   │   └── cpsc-reports/
-│   │       └── cpsc-reports-service.test.ts
+│   │   ├── cpsc-reports/
+│   │   │   └── cpsc-reports-service.test.ts
+│   │   └── cpsc-violations/
+│   │       ├── cpsc-violations-service.test.ts
+│   │       └── xlsx-parser.test.ts
 │   ├── tools/
 │   │   ├── advertised-text.test.ts
 │   │   ├── count-paging.test.ts
@@ -205,6 +214,7 @@ cpsc-recalls-mcp-server/
 │   │   ├── cpsc-search-recalls-filters.test.ts
 │   │   ├── cpsc-search-recalls.tool.test.ts
 │   │   ├── cpsc-search-reports.tool.test.ts
+│   │   ├── cpsc-search-violations.tool.test.ts
 │   │   ├── markdown-escape.test.ts
 │   │   ├── markdown-rendering.test.ts
 │   │   ├── recall-notice.test.ts
