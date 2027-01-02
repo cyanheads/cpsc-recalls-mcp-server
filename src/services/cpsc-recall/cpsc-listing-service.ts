@@ -78,7 +78,7 @@ const COMBINING_MARKS_PATTERN = /\p{Mn}/gu;
 const STRIPPED_QUOTE_MARKS_PATTERN = /[\u2018\u2019\u201c\u201d'"]/g;
 const NON_ALNUM_RUN_PATTERN = /[^a-z0-9]+/g;
 /** Windows-1252 C1 numeric entities (`&#128;`–`&#159;` / `&#x80;`–`&#x9f;`) left raw by `normalizeText`. */
-const WIN1252_ENTITY_PATTERN = /&#(1[2-5]\d);|&#x([89][0-9a-f]);/gi;
+const WIN1252_ENTITY_PATTERN = /&#(12[89]|1[3-5]\d);|&#x([89][0-9a-f]);/gi;
 /** Parenthesized trademark/registered marks `(tm)` / `(r)` (leaves `(c)` statutory subsections intact). */
 const PAREN_TRADEMARK_PATTERN = /\((?:tm|r)\)/gi;
 const WIN1252_DEDUP_CHARS = new Map<number, string>([

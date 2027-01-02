@@ -200,6 +200,13 @@ describe('cpsc-listing-service pure helpers', () => {
       expect(normalizeNoticeTitleForDedup('Rule 1110(c) Notice')).toContain('1110 c notice');
     });
 
+    it('preserves ASCII decimal entities 120–126 for normalizeText while intercepting 128–159', () => {
+      expect(normalizeNoticeTitleForDedup('&#120;&#121;&#122; foo&#123;bar&#126;baz')).toBe(
+        'xyz foo bar baz',
+      );
+      expect(normalizeNoticeTitleForDedup('Model&#128;X&#159;Y')).toBe('modelxy');
+    });
+
     it('runs in linear time on adversarial punctuation and line-break shapes', () => {
       for (const make of [
         (length: number) => `${'---"’'.repeat(Math.floor(length / 5))}a`,
