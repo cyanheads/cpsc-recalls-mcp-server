@@ -167,7 +167,7 @@ ARG APP_VERSION
 ARG BUILD_DATE
 ARG VCS_REF
 LABEL org.opencontainers.image.title="cpsc-recalls-mcp-server"
-LABEL org.opencontainers.image.description="Search and retrieve US consumer product recalls, stop-use safety warnings, enforcement penalties, and SaferProducts.gov incident reports from the CPSC via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Search and retrieve US consumer product recalls, stop-use safety warnings, Notices of Violation, enforcement penalties, and SaferProducts.gov incident reports from the CPSC via MCP. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/cpsc-recalls-mcp-server"
 LABEL org.opencontainers.image.url="https://github.com/cyanheads/cpsc-recalls-mcp-server"

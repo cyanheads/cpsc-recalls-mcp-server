@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: cpsc-recalls-mcp-server
-abstract: "MCP server for US consumer product recalls, stop-use safety warnings, enforcement penalties, and SaferProducts.gov public incident reports from the Consumer Product Safety Commission."
+abstract: "MCP server for US consumer product recalls, stop-use safety warnings, Notices of Violation, enforcement penalties, and SaferProducts.gov public incident reports from the Consumer Product Safety Commission."
 type: software
 authors:
   - family-names: Hand
@@ -16,6 +16,7 @@ keywords:
   - product-safety
   - recalls
   - warnings
+  - notices-of-violation
   - penalties
   - incident-reports
   - saferproducts
