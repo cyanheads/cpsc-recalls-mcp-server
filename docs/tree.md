@@ -1,6 +1,6 @@
 # cpsc-recalls-mcp-server - Directory Structure
 
-Generated on: 2027-01-02 00:50:58
+Generated on: 2027-01-02 01:40:33
 
 ```text
 cpsc-recalls-mcp-server/
@@ -28,6 +28,7 @@ cpsc-recalls-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

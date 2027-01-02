@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2027-01-01
+
+Add CPSC Notices of Violation search (cpsc_search_violations), multi-field recall query search, and submitted report UPCs, plus fixes for withdrawn remedies, alternate recall numbers, warning lag, hyphen/slash queries, updated_end, and image captions.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-27 · ⚠️ Breaking
 
 Add stop-use product safety warnings, supplemental recalls, enforcement penalties, and SaferProducts.gov incident reports, plus country filtering, counts, 4-field hazard search, and normalized text matching.
